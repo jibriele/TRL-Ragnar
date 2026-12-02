@@ -90,9 +90,10 @@ export function ResultsStage({
         row,
         group: groupMap.get(row.routeGroupId) || null,
         result: snapshot.results[row.routeFingerprint] || null,
+        job: snapshot.jobs[row.routeGroupId] || null,
       })
     );
-  }, [snapshot.rows, snapshot.routeGroups, snapshot.results]);
+  }, [snapshot.rows, snapshot.routeGroups, snapshot.results, snapshot.jobs]);
 
   const counts = useMemo(() => {
     let validApiOrCache = 0;
@@ -173,7 +174,8 @@ export function ResultsStage({
         (item.row.modePlan.access_mode || '').toLowerCase().includes(q) ||
         (item.row.modePlan.transfer_mode || '').toLowerCase().includes(q) ||
         (item.row.modePlan.egress_mode || '').toLowerCase().includes(q) ||
-        item.status.toLowerCase().includes(q)
+        item.status.toLowerCase().includes(q) ||
+        item.queueStatus.toLowerCase().includes(q)
       );
     });
   }, [mappedRows, filter, searchQuery]);
@@ -447,7 +449,10 @@ export function ResultsStage({
                       )}
                     </td>
                     <td className={`whitespace-nowrap px-2.5 py-2.5 font-mono text-[11px] ${statusTextClass(item.status)}`}>
-                      {item.status}
+                      <div>{item.status}</div>
+                      <div className="text-[10px] font-normal text-slate-500">
+                        Antrean: {item.queueStatus}
+                      </div>
                     </td>
                     <td className="whitespace-nowrap px-3 py-2.5 text-right">
                       <button

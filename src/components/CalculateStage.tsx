@@ -31,12 +31,14 @@ interface CalculateStageProps {
   providerHealth: ProviderHealthStatus | null;
   slotsSummary: ApiSlotsSummaryResponse | null;
   isRunning: boolean;
+  isTestingSlot?: boolean;
   storageWarning: string | null;
   exportLicensePolicy: ProviderExportLicensePolicy;
   onChangeExportLicensePolicy: (policy: ProviderExportLicensePolicy) => void;
   onStartBatch: (useDryRun: boolean) => void;
   onPauseBatch: () => void;
   onCancelBatch: () => void;
+  onTestActiveSlot?: () => void;
   onExportPortableCheckpoint: () => void;
   onImportPortableFile: (file: File) => void;
   onExportCarbonEmission: () => void;
@@ -52,12 +54,14 @@ export function CalculateStage({
   providerHealth,
   slotsSummary,
   isRunning,
+  isTestingSlot = false,
   storageWarning,
   exportLicensePolicy,
   onChangeExportLicensePolicy,
   onStartBatch,
   onPauseBatch,
   onCancelBatch,
+  onTestActiveSlot,
   onExportPortableCheckpoint,
   onImportPortableFile,
   onExportCarbonEmission,
@@ -70,6 +74,7 @@ export function CalculateStage({
   const progressPct = portableSummary.progressPct;
 
   const isPaused = checkpoint?.batchState === 'PAUSED';
+  const isCancelled = checkpoint?.batchState === 'CANCELLED';
   const isCompleted =
     checkpoint?.batchState === 'COMPLETED' &&
     (checkpoint?.pendingJobs || 0) === 0 &&
@@ -78,9 +83,33 @@ export function CalculateStage({
     portableSummary.autoQueueRespondents > 0 ||
     preflight.apiJobsNeeded > 0 ||
     (checkpoint?.pendingJobs || 0) > 0 ||
-    (checkpoint?.failedJobs || 0) > 0;
-  const liveReady = Boolean(providerHealth?.proxyConfigured);
+    portableSummary.failedRetryable > 0;
+  const hasPriorProgress =
+    isPaused ||
+    isCancelled ||
+    portableSummary.completedValid > 0 ||
+    (checkpoint?.completedJobs || 0) > 0 ||
+    (checkpoint?.cacheHitJobs || 0) > 0 ||
+    (checkpoint?.failedJobs || 0) > 0 ||
+    (checkpoint?.physicalRequestsUsedInScope || 0) > 0;
   const activeSlot = slotsSummary?.slots.find((s) => s.isActive) || null;
+  const hasProxyKey = Boolean(providerHealth?.proxyConfigured || activeSlot?.isConfigured);
+  const placesState = activeSlot?.placesProbe.state || providerHealth?.placesApiState || 'UNTESTED';
+  const routesState = activeSlot?.routesProbe.state || providerHealth?.routesApiState || 'UNTESTED';
+  const liveVerified =
+    placesState === 'OK' && routesState === 'OK' && Boolean(providerHealth?.liveVerified ?? true);
+  const hasSlotError =
+    hasProxyKey &&
+    ((placesState !== 'OK' && placesState !== 'UNTESTED') ||
+      (routesState !== 'OK' && routesState !== 'UNTESTED'));
+  const showStopDiagnostics =
+    !isRunning &&
+    !isCompleted &&
+    (isPaused ||
+      isCancelled ||
+      Boolean(checkpoint?.stopReasonCode && checkpoint.stopReasonCode !== 'NONE') ||
+      Boolean(checkpoint?.pauseReason) ||
+      (hasPriorProgress && hasRemaining));
 
   const handlePortableFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -140,17 +169,21 @@ export function CalculateStage({
           <div className="mt-0.5 text-[11px] text-emerald-700">Otomatis dilewati</div>
         </div>
         <div className="p-4">
-          <div className="text-xs font-medium text-slate-500">Belum Dihitung</div>
+          <div className="text-xs font-medium text-slate-500">Antrean Siap (QUEUED)</div>
           <div className="mt-1 font-display text-2xl font-bold text-[#1E3A8A] tabular-nums">
             {(
-              portableSummary.notCalculated +
-              portableSummary.interruptedResumable +
-              portableSummary.simulationOnly +
-              portableSummary.needsRecalculation
+              checkpoint?.queueCounts
+                ? checkpoint.queueCounts.QUEUED +
+                  checkpoint.queueCounts.CLASSIFIED_READY +
+                  checkpoint.queueCounts.PROCESSING
+                : portableSummary.notCalculated +
+                  portableSummary.interruptedResumable +
+                  portableSummary.simulationOnly +
+                  portableSummary.needsRecalculation
             ).toLocaleString('id-ID')}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500">
-            {portableSummary.autoQueueUniqueGroups} grup antrean
+            {checkpoint?.pendingJobs ?? portableSummary.autoQueueUniqueGroups} grup antrean
           </div>
         </div>
         <div className="p-4">
@@ -261,33 +294,55 @@ export function CalculateStage({
               </button>
             </div>
 
-            {/* Active Slot Status Card */}
+            {/* Active Slot Status Card (Strictly verified Places + Routes, NEVER claims healthy if UNTESTED!) */}
             <div
               className={`rounded-lg border px-4 py-3 text-xs ${
-                liveReady
+                liveVerified
                   ? 'border-emerald-200 bg-emerald-50/50 text-slate-800'
-                  : 'border-amber-200 bg-amber-50/60 text-slate-800'
+                  : hasSlotError
+                    ? 'border-rose-200 bg-rose-50/60 text-slate-800'
+                    : 'border-amber-200 bg-amber-50/60 text-slate-800'
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 font-semibold text-slate-900">
                   <KeyRound className="h-3.5 w-3.5 text-[#1E3A8A]" />
                   <span>
-                    Slot Aktif: {activeSlot?.slotId || providerHealth?.activeSlotId || 'SLOT_01'} —{' '}
+                    Slot Aktif: {activeSlot?.slotId || providerHealth?.activeSlotId || settings.activeSlotId || 'SLOT_01'} —{' '}
                     {activeSlot?.alias ||
                       providerHealth?.activeSlotAlias ||
                       settings.providerProjectScopeLabel}
                   </span>
                 </span>
-                <span
-                  className={`rounded border px-2 py-0.5 font-mono text-[10px] font-bold ${
-                    liveReady
-                      ? 'border-emerald-300 bg-emerald-100 text-emerald-800'
-                      : 'border-amber-300 bg-amber-100 text-amber-900'
-                  }`}
-                >
-                  {liveReady ? 'MODE LIVE SIAP' : 'MODE LIVE BELUM SIAP'}
-                </span>
+                <div className="flex items-center gap-2">
+                  {hasProxyKey && onTestActiveSlot && (
+                    <button
+                      type="button"
+                      disabled={isTestingSlot || isRunning}
+                      onClick={onTestActiveSlot}
+                      className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      {isTestingSlot ? 'Menguji Places & Routes...' : 'Uji Koneksi Slot'}
+                    </button>
+                  )}
+                  <span
+                    className={`rounded border px-2 py-0.5 font-mono text-[10px] font-bold ${
+                      liveVerified
+                        ? 'border-emerald-300 bg-emerald-100 text-emerald-800'
+                        : hasSlotError
+                          ? 'border-rose-300 bg-rose-100 text-rose-800'
+                          : 'border-amber-300 bg-amber-100 text-amber-900'
+                    }`}
+                  >
+                    {liveVerified
+                      ? 'MODE LIVE SIAP'
+                      : hasSlotError
+                        ? 'SLOT BERMASALAH'
+                        : hasProxyKey
+                          ? 'BELUM TERUJI (UNTESTED)'
+                          : 'KEY BELUM DIATUR'}
+                  </span>
+                </div>
               </div>
               <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-600">
                 <span>Project: {activeSlot?.projectLabel || providerHealth?.projectLabel || '—'}</span>
@@ -295,12 +350,24 @@ export function CalculateStage({
                   Key: {activeSlot?.maskedKeyHint || providerHealth?.maskedKeyHint || 'Belum diatur'}
                 </span>
                 <span>
-                  Places: {activeSlot?.placesProbe.state || providerHealth?.placesApiState || 'UNTESTED'}
+                  Places API:{' '}
+                  <strong className={placesState === 'OK' ? 'text-emerald-700' : placesState === 'UNTESTED' ? 'text-amber-800' : 'text-rose-700'}>
+                    {placesState}
+                  </strong>
                 </span>
                 <span>
-                  Routes: {activeSlot?.routesProbe.state || providerHealth?.routesApiState || 'UNTESTED'}
+                  Routes API:{' '}
+                  <strong className={routesState === 'OK' ? 'text-emerald-700' : routesState === 'UNTESTED' ? 'text-amber-800' : 'text-rose-700'}>
+                    {routesState}
+                  </strong>
                 </span>
               </div>
+              {hasProxyKey && !liveVerified && (
+                <p className="mt-1.5 text-[11px] text-slate-600">
+                  Slot belum diklaim sehat sebelum Places API dan Routes API sama-sama lolos uji koneksi. Menekan{' '}
+                  <strong>LANJUTKAN PERHITUNGAN</strong> akan menguji keduanya otomatis sebelum antrean berjalan.
+                </p>
+              )}
             </div>
 
             {storageWarning && (
@@ -310,13 +377,94 @@ export function CalculateStage({
               </div>
             )}
 
-            {isPaused && checkpoint?.pauseReason && (
-              <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
-                <div className="flex items-start gap-2 font-semibold">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-                  <span>Status Checkpoint Siap Lanjutkan</span>
+            {/* Clear 7-Field Stop Reason & Checkpoint Diagnostic Panel */}
+            {showStopDiagnostics && (
+              <div
+                className={`space-y-2.5 rounded-lg border px-4 py-3.5 text-xs ${
+                  checkpoint?.canAutoContinue === false
+                    ? 'border-rose-200 bg-rose-50/70 text-rose-950'
+                    : 'border-amber-200 bg-amber-50/80 text-amber-950'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                  <span className="flex items-center gap-2">
+                    <AlertTriangle
+                      className={`h-4 w-4 shrink-0 ${
+                        checkpoint?.canAutoContinue === false ? 'text-rose-700' : 'text-amber-700'
+                      }`}
+                    />
+                    <span>Ringkasan Checkpoint &amp; Penyebab Berhenti</span>
+                  </span>
+                  {checkpoint?.stopReasonCode && checkpoint.stopReasonCode !== 'NONE' && (
+                    <span className="font-mono text-[11px] font-bold">
+                      [{checkpoint.stopReasonCode}]
+                    </span>
+                  )}
                 </div>
-                <p className="leading-relaxed text-amber-900">{checkpoint.pauseReason}</p>
+
+                <dl className="grid grid-cols-1 gap-x-4 gap-y-1.5 border-t border-black/10 pt-2 sm:grid-cols-2">
+                  <div>
+                    <dt className="text-[11px] opacity-75">Responden terakhir yang berhasil</dt>
+                    <dd className="font-mono font-semibold">
+                      {checkpoint?.lastCompletedRespondentId || 'Belum ada'}{' '}
+                      {checkpoint?.lastCompletedRouteGroupId
+                        ? `(${checkpoint.lastCompletedRouteGroupId})`
+                        : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] opacity-75">Responden berikutnya yang belum dikerjakan</dt>
+                    <dd className="font-mono font-semibold">
+                      {checkpoint?.nextPendingRespondentId ||
+                        (hasRemaining
+                          ? 'Antrean siap diproses (klik LANJUTKAN PERHITUNGAN)'
+                          : 'Tidak ada antrean')}{' '}
+                      {checkpoint?.nextPendingRouteGroupId
+                        ? `(${checkpoint.nextPendingRouteGroupId})`
+                        : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] opacity-75">Jumlah berhasil (valid permanen)</dt>
+                    <dd className="font-mono font-semibold text-emerald-800">
+                      {portableSummary.completedValid} responden ({checkpoint?.completedJobs || 0} API ·{' '}
+                      {checkpoint?.cacheHitJobs || 0} Cache/Import)
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] opacity-75">Jumlah gagal / tertahan sementara</dt>
+                    <dd className="font-mono font-semibold text-rose-800">
+                      {portableSummary.failedRetryable} retryable · {portableSummary.failedFinal} gagal final
+                      {' '}({checkpoint?.failedJobs || 0} grup)
+                    </dd>
+                  </div>
+                </dl>
+
+                <div className="space-y-1 border-t border-black/10 pt-2">
+                  <div>
+                    <span className="font-semibold">Penyebab berhenti: </span>
+                    <span>
+                      {checkpoint?.stopReasonMessage ||
+                        checkpoint?.pauseReason ||
+                        'Antrean belum selesai dan siap dilanjutkan dari checkpoint.'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="font-semibold">Dapat dilanjutkan otomatis: </span>
+                    <span className="font-mono font-semibold">
+                      {checkpoint?.canAutoContinue === false
+                        ? 'Tidak (perlu tindakan pada slot/project)'
+                        : 'Ya'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="font-semibold">Tindakan yang diperlukan: </span>
+                    <span>
+                      {checkpoint?.requiredAction ||
+                        'Klik LANJUTKAN PERHITUNGAN untuk meneruskan dari checkpoint terakhir.'}
+                    </span>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -354,6 +502,14 @@ export function CalculateStage({
                     Cache / Import:{' '}
                     <strong className="text-emerald-700">{checkpoint.cacheHitJobs}</strong>
                   </span>
+                  {hasRemaining && checkpoint.nextPendingRespondentId && (
+                    <span>
+                      Antrean Berikutnya:{' '}
+                      <strong className="font-mono text-[#1E3A8A]">
+                        {checkpoint.nextPendingRespondentId}
+                      </strong>
+                    </span>
+                  )}
                   {(checkpoint.dryRunSimulatedJobs || 0) > 0 && (
                     <span>
                       Simulasi Dry-Run:{' '}
@@ -387,6 +543,9 @@ export function CalculateStage({
                         {portableSummary.autoQueueRespondents} responden belum selesai (
                         {portableSummary.autoQueueUniqueGroups} grup rute unik)
                       </strong>
+                      {checkpoint?.nextPendingRespondentId
+                        ? ` mulai dari ${checkpoint.nextPendingRespondentId}`
+                        : ''}
                       . {portableSummary.needsReview + portableSummary.failedFinal} responden review/final
                       tetap ditahan.
                     </p>
@@ -400,7 +559,7 @@ export function CalculateStage({
                         className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A8A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF]"
                       >
                         <Play className="h-3.5 w-3.5" />
-                        <span>Ya, Mulai Lanjutkan Sekarang</span>
+                        <span>Ya, Lanjutkan Dari Checkpoint</span>
                       </button>
                       <button
                         type="button"
@@ -415,12 +574,18 @@ export function CalculateStage({
                   <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
                     <button
                       type="button"
-                      disabled={!liveReady || (!hasRemaining && isCompleted)}
+                      disabled={!hasProxyKey || isTestingSlot || (!hasRemaining && isCompleted)}
                       onClick={() => setConfirmLiveStart(true)}
                       className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#1E3A8A] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
                     >
-                      {isPaused ? <RefreshCw className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                      <span>HITUNG YANG BELUM SELESAI</span>
+                      {hasPriorProgress ? <RefreshCw className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                      <span>
+                        {isCompleted && !hasRemaining
+                          ? 'SEMUA ANTREAN SELESAI'
+                          : hasPriorProgress
+                            ? 'LANJUTKAN PERHITUNGAN'
+                            : 'MULAI HITUNG YANG BELUM SELESAI'}
+                      </span>
                     </button>
                     <button
                       type="button"

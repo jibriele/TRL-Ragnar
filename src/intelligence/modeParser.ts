@@ -3,6 +3,7 @@ import type {
   ConfidenceLevel,
   MainModeCategory,
   ModeDecisionCategory,
+  ModeGranularRole,
   ModeSegmentPlan,
   ModeSegmentRole,
   ProviderTravelMode,
@@ -126,9 +127,56 @@ export function splitTopLevelPipes(raw: string): string[] {
   return parts;
 }
 
+const LOCAL_PUBLIC_TRANSIT_GROUP = new Set<CanonicalModeId>([
+  'MIKROTRANS',
+  'JAKLINGKO',
+  'ANGKOT',
+]);
+
+/**
+ * Checks whether top-level slash-separated parts inside a single token represent
+ * synonyms/equivalent labels for ONE mode group (e.g., `KRL / Commuter Line`, `Ojek Online / Ojol`,
+ * `Mikrotrans / JakLingko / Angkot Reguler`) rather than conflicting transport classes.
+ */
+function areSlashPartsEquivalentOrSingleGroup(segmentRaw: string): boolean {
+  const clean = normalizeText(segmentRaw);
+  if (!clean.includes('/')) return false;
+  const parts: string[] = [];
+  let buf = '';
+  let depth = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    if (depth === 0 && ch === '/') {
+      const t = buf.trim();
+      if (t) parts.push(t);
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  const tail = buf.trim();
+  if (tail) parts.push(tail);
+  if (parts.length <= 1) return true;
+
+  const classifiedIds = parts.map((p) => classifySingleModeToken(p).canonicalModeId);
+  if (classifiedIds.some((id) => id === 'UNKNOWN')) return false;
+
+  const uniqueIds = new Set(classifiedIds);
+  if (uniqueIds.size === 1) return true;
+  if (classifiedIds.every((id) => LOCAL_PUBLIC_TRANSIT_GROUP.has(id))) return true;
+  if (
+    classifiedIds.every((id) => id === 'TAKSI_ONLINE' || id === 'TAKSI_KONVENSIONAL')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Detects ambiguous top-level separators (`,`, `;`, `+`, `&`, `/`, ` dan `)
- * OUTSIDE parentheses and OUTSIDE known official dictionary slash labels.
+ * OUTSIDE parentheses and OUTSIDE known official dictionary/synonym slash labels.
  */
 export function detectAmbiguousSeparators(segmentRaw: string): string[] {
   const clean = normalizeText(segmentRaw);
@@ -137,6 +185,7 @@ export function detectAmbiguousSeparators(segmentRaw: string): string[] {
   if (KNOWN_SINGLE_LABEL_SLASHES.has(lower)) {
     return [];
   }
+  const slashIsSingleGroup = areSlashPartsEquivalentOrSingleGroup(clean);
 
   const found = new Set<string>();
   let depth = 0;
@@ -157,6 +206,7 @@ export function detectAmbiguousSeparators(segmentRaw: string): string[] {
       else if (ch === '&') found.add('&');
       else if (ch === '/') {
         const isKnownSlashSubstring =
+          slashIsSingleGroup ||
           lower.includes('transjakarta / brt') ||
           lower.includes('transjakarta/brt') ||
           lower.includes('mikrotrans / jaklingko') ||
@@ -836,6 +886,27 @@ export function formatSegmentRoleLabel(role?: ModeSegmentRole | null): string {
   }
 }
 
+export function formatGranularRoleLabel(role?: ModeGranularRole | null): string {
+  switch (role) {
+    case 'PRIVATE_FEEDER':
+      return 'Private Feeder (Akses Kendaraan Pribadi/Ojol)';
+    case 'PUBLIC_TRANSPORT_FEEDER':
+      return 'Public Transport Feeder (Angkutan Umum Pengumpan)';
+    case 'PUBLIC_TRANSPORT_TRUNK':
+      return 'Public Transport Trunk (Angkutan Umum Utama)';
+    case 'PUBLIC_TRANSPORT_TRANSFER':
+      return 'Public Transport Transfer (Angkutan Umum Lanjutan)';
+    case 'PRIVATE_EGRESS':
+      return 'Private Egress (Akses Akhir ke Kampus)';
+    case 'SINGLE_MAIN_MODE':
+      return 'Moda Utama Tunggal';
+    case 'UNVERIFIED_ROLE':
+      return 'Peran Belum Terverifikasi';
+    default:
+      return 'Belum Ditetapkan';
+  }
+}
+
 export function formatMainModeCategoryLabel(category?: MainModeCategory | null): string {
   switch (category) {
     case 'ANGKUTAN_UMUM_MASSAL':
@@ -913,6 +984,14 @@ interface RoleClassificationOutput {
   egress_mode: string | null;
   main_mode_category: MainModeCategory;
   travel_pattern: TravelPattern;
+  isMultimodalPublicTransport: boolean;
+  mainModeGroupLabel: string | null;
+  public_transport_chain: string[];
+  private_feeder_mode: string | null;
+  public_transport_feeder_mode: string | null;
+  public_transport_trunk_mode: string | null;
+  public_transport_transfer_mode: string | null;
+  private_egress_mode: string | null;
   primaryMainModeId: CanonicalModeId;
   mainModeIds: CanonicalModeId[];
   accessModeId: CanonicalModeId | null;
@@ -924,7 +1003,8 @@ interface RoleClassificationOutput {
 
 /**
  * Classifies each segment's functional role (ACCESS_FEEDER, MAIN_MODE, TRANSFER_MODE, EGRESS_MODE)
- * based on journey context & transit hierarchy rather than assuming segments[0] is the main mode.
+ * AND explicit 5-way granular role (PRIVATE_FEEDER, PUBLIC_TRANSPORT_FEEDER,
+ * PUBLIC_TRANSPORT_TRUNK, PUBLIC_TRANSPORT_TRANSFER, PRIVATE_EGRESS).
  */
 function classifyModeChainRoles(params: {
   segments: ModeSegmentPlan[];
@@ -944,6 +1024,14 @@ function classifyModeChainRoles(params: {
       egress_mode: null,
       main_mode_category: 'TIDAK_DIKETAHUI',
       travel_pattern: 'PERLU_REVIEW',
+      isMultimodalPublicTransport: false,
+      mainModeGroupLabel: null,
+      public_transport_chain: [],
+      private_feeder_mode: null,
+      public_transport_feeder_mode: null,
+      public_transport_trunk_mode: null,
+      public_transport_transfer_mode: null,
+      private_egress_mode: null,
       primaryMainModeId: 'UNKNOWN',
       mainModeIds: [],
       accessModeId: null,
@@ -959,6 +1047,11 @@ function classifyModeChainRoles(params: {
     const only = segs[0];
     const isUnresolvedOrAmbig = params.hasUnresolvedToken || params.hasAmbiguousTokenOrDelimiter;
     only.segmentRole = isUnresolvedOrAmbig ? 'UNVERIFIED_ROLE' : 'MAIN_MODE';
+    only.granularRole = isUnresolvedOrAmbig
+      ? 'UNVERIFIED_ROLE'
+      : only.isTransit
+        ? 'PUBLIC_TRANSPORT_TRUNK'
+        : 'SINGLE_MAIN_MODE';
     const cat: MainModeCategory = isUnresolvedOrAmbig
       ? only.canonicalModeId === 'UNKNOWN'
         ? 'TIDAK_DIKETAHUI'
@@ -981,6 +1074,14 @@ function classifyModeChainRoles(params: {
       egress_mode: null,
       main_mode_category: cat,
       travel_pattern: isUnresolvedOrAmbig ? 'PERLU_REVIEW' : 'TUNGGAL',
+      isMultimodalPublicTransport: false,
+      mainModeGroupLabel: formatMainModeCategoryLabel(cat),
+      public_transport_chain: only.isTransit ? [only.canonicalLabel] : [],
+      private_feeder_mode: null,
+      public_transport_feeder_mode: null,
+      public_transport_trunk_mode: only.isTransit ? only.canonicalLabel : null,
+      public_transport_transfer_mode: null,
+      private_egress_mode: null,
       primaryMainModeId: only.canonicalModeId,
       mainModeIds: [only.canonicalModeId],
       accessModeId: null,
@@ -1005,48 +1106,63 @@ function classifyModeChainRoles(params: {
 
   // 2A. Chain contains Public Transport -> public transport is the MAIN MODE backbone!
   if (anyTransitIndices.length > 0) {
-    // If mass public transit (KRL/MRT/LRT/TransJakarta/Bus) exists, any leading local feeder
-    // (like Angkot -> KRL) before the first mass transit leg acts as ACCESS_FEEDER.
-    // Exception: if ALL segments are public transit (e.g. KRL -> TransJakarta -> Mikrotrans),
-    // preserve the entire sequence as ANGKUTAN UMUM MULTIMODA.
     const allSegmentsAreTransit = anyTransitIndices.length === segs.length;
 
     let firstMainIdx = anyTransitIndices[0];
     if (massTransitIndices.length > 0) {
-      // Any leading private/on-demand vehicle OR local feeder (Angkot/Mikrotrans/JakLingko)
-      // that precedes the first mass public transport leg (e.g., Motor -> KRL or Angkot -> KRL)
-      // serves as ACCESS_FEEDER. Conversely, chains that already start on mass transit
-      // (e.g., KRL -> TransJakarta -> Mikrotrans) keep firstMainIdx = 0 as ANGKUTAN UMUM MULTIMODA.
       firstMainIdx = massTransitIndices[0];
     }
     const lastTransitIdx = anyTransitIndices[anyTransitIndices.length - 1];
 
     const accessSegs: ModeSegmentPlan[] = [];
+    const privateFeederSegs: ModeSegmentPlan[] = [];
+    const publicFeederSegs: ModeSegmentPlan[] = [];
     const mainTransitSegs: ModeSegmentPlan[] = [];
     const transferSegs: ModeSegmentPlan[] = [];
+    const publicTransferSegs: ModeSegmentPlan[] = [];
     const egressSegs: ModeSegmentPlan[] = [];
 
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i];
       if (i < firstMainIdx) {
         seg.segmentRole = 'ACCESS_FEEDER';
+        if (seg.isTransit || LOCAL_PUBLIC_TRANSIT_MODES.has(seg.canonicalModeId)) {
+          seg.granularRole = 'PUBLIC_TRANSPORT_FEEDER';
+          publicFeederSegs.push(seg);
+        } else {
+          seg.granularRole = 'PRIVATE_FEEDER';
+          privateFeederSegs.push(seg);
+        }
         accessSegs.push(seg);
       } else if (i === firstMainIdx) {
         seg.segmentRole = 'MAIN_MODE';
+        seg.granularRole = 'PUBLIC_TRANSPORT_TRUNK';
         mainTransitSegs.push(seg);
       } else if (i <= lastTransitIdx) {
         seg.segmentRole = 'TRANSFER_MODE';
-        transferSegs.push(seg);
         if (seg.isTransit) {
+          seg.granularRole = 'PUBLIC_TRANSPORT_TRANSFER';
+          publicTransferSegs.push(seg);
           mainTransitSegs.push(seg);
+        } else {
+          seg.granularRole = 'PRIVATE_FEEDER';
         }
+        transferSegs.push(seg);
       } else {
         seg.segmentRole = 'EGRESS_MODE';
+        seg.granularRole = 'PRIVATE_EGRESS';
         egressSegs.push(seg);
       }
     }
 
-    const hasMassTransit = mainTransitSegs.some((s) => MASS_PUBLIC_TRANSIT_MODES.has(s.canonicalModeId));
+    // Preserve ALL public transport services (including PUBLIC_TRANSPORT_FEEDER like Mikrotrans/JakLingko/Angkot)
+    const allPublicTransportSegs = segs.filter((s) => s.isTransit);
+    const publicTransportChain = allPublicTransportSegs.map((s) => s.canonicalLabel);
+    const isMultimodalPublicTransport = allPublicTransportSegs.length > 1;
+
+    const hasMassTransit =
+      mainTransitSegs.some((s) => MASS_PUBLIC_TRANSIT_MODES.has(s.canonicalModeId)) ||
+      allPublicTransportSegs.some((s) => MASS_PUBLIC_TRANSIT_MODES.has(s.canonicalModeId));
     const mainCategory: MainModeCategory = hasMassTransit
       ? 'ANGKUTAN_UMUM_MASSAL'
       : 'ANGKUTAN_UMUM_LOKAL';
@@ -1065,22 +1181,44 @@ function classifyModeChainRoles(params: {
     const transferModeLabel = transferSegs.length > 0 ? transferSegs.map((s) => s.canonicalLabel).join(' -> ') : null;
     const egressModeLabel = egressSegs.length > 0 ? egressSegs.map((s) => s.canonicalLabel).join(' -> ') : null;
 
+    const privateFeederLabel =
+      privateFeederSegs.length > 0 ? privateFeederSegs.map((s) => s.canonicalLabel).join(' -> ') : null;
+    const publicFeederLabel =
+      publicFeederSegs.length > 0 ? publicFeederSegs.map((s) => s.canonicalLabel).join(' -> ') : null;
+    const publicTrunkLabel = mainTransitSegs[0]?.canonicalLabel ?? null;
+    const publicTransferLabel =
+      publicTransferSegs.length > 0 ? publicTransferSegs.map((s) => s.canonicalLabel).join(' -> ') : null;
+    const privateEgressLabel = egressModeLabel;
+
+    const mainModeGroupLabel = isMultimodalPublicTransport
+      ? 'ANGKUTAN UMUM MULTIMODA'
+      : formatMainModeCategoryLabel(mainCategory);
+
     const reasonParts: string[] = [];
-    if (accessModeLabel) {
+    if (privateFeederLabel) {
       reasonParts.push(
-        `${accessModeLabel} berperan sebagai moda pengumpan (access/feeder) menuju titik akses transportasi umum, bukan moda utama.`
+        `${privateFeederLabel} berperan sebagai pengumpan (private feeder / access) menuju titik simpul angkutan umum, bukan moda utama.`
+      );
+    }
+    if (publicFeederLabel) {
+      reasonParts.push(
+        `${publicFeederLabel} adalah angkutan umum pengumpan (PUBLIC TRANSPORT FEEDER) dan tetap dipertahankan dalam rangkaian angkutan umum (${publicTransportChain.join(' -> ')}).`
       );
     }
     if (allSegmentsAreTransit && mainTransitSegs.length > 1) {
       reasonParts.push(
-        `Seluruh segmen (${mainLabels.join(' -> ')}) merupakan rangkaian angkutan umum multimoda yang dipertahankan sesuai urutan.`
+        `Seluruh segmen (${mainLabels.join(' -> ')}) merupakan rangkaian ANGKUTAN UMUM MULTIMODA yang dipertahankan sesuai urutan.`
       );
     } else if (mainTransitSegs.length > 1) {
       reasonParts.push(
-        `${mainTransitSegs[0].canonicalLabel} menjadi moda angkutan umum utama dengan lanjutan/transfer ${mainTransitSegs
+        `${mainTransitSegs[0].canonicalLabel} menjadi trunk dengan lanjutan ${mainTransitSegs
           .slice(1)
           .map((s) => s.canonicalLabel)
-          .join(' -> ')} sehingga kategori utama adalah ${formatMainModeCategoryLabel(mainCategory)}.`
+          .join(' -> ')} sehingga kategori perjalanan adalah ANGKUTAN UMUM MULTIMODA (${formatMainModeCategoryLabel(mainCategory)}).`
+      );
+    } else if (publicFeederLabel) {
+      reasonParts.push(
+        `${mainTransitSegs[0].canonicalLabel} menjadi angkutan umum utama (trunk) setelah pengumpan umum ${publicFeederLabel}, sehingga seluruh segmen angkutan umum (${publicTransportChain.join(' -> ')}) dipertahankan.`
       );
     } else {
       reasonParts.push(
@@ -1089,7 +1227,7 @@ function classifyModeChainRoles(params: {
     }
     if (egressModeLabel) {
       reasonParts.push(
-        `${egressModeLabel} berperan sebagai moda akhir (egress) dari titik turun transportasi umum menuju kampus.`
+        `${egressModeLabel} berperan sebagai moda akhir (private egress) dari stasiun/halte menuju kampus.`
       );
     }
 
@@ -1101,6 +1239,14 @@ function classifyModeChainRoles(params: {
       egress_mode: egressModeLabel,
       main_mode_category: mainCategory,
       travel_pattern: params.hasAmbiguousTokenOrDelimiter || params.hasUnresolvedToken ? 'PERLU_REVIEW' : 'MULTIMODA',
+      isMultimodalPublicTransport,
+      mainModeGroupLabel,
+      public_transport_chain: publicTransportChain,
+      private_feeder_mode: privateFeederLabel,
+      public_transport_feeder_mode: publicFeederLabel,
+      public_transport_trunk_mode: publicTrunkLabel,
+      public_transport_transfer_mode: publicTransferLabel,
+      private_egress_mode: privateEgressLabel,
       primaryMainModeId: mainTransitSegs[0].canonicalModeId,
       mainModeIds: mainTransitSegs.map((s) => s.canonicalModeId),
       accessModeId: accessSegs[0]?.canonicalModeId ?? null,
@@ -1128,11 +1274,14 @@ function classifyModeChainRoles(params: {
     for (let i = 0; i < segs.length; i++) {
       if (i < mainIdx) {
         segs[i].segmentRole = 'ACCESS_FEEDER';
+        segs[i].granularRole = 'PRIVATE_FEEDER';
         accessSegs.push(segs[i]);
       } else if (i === mainIdx) {
         segs[i].segmentRole = 'MAIN_MODE';
+        segs[i].granularRole = 'SINGLE_MAIN_MODE';
       } else {
         segs[i].segmentRole = 'EGRESS_MODE';
+        segs[i].granularRole = 'PRIVATE_EGRESS';
         egressSegs.push(segs[i]);
       }
     }
@@ -1149,6 +1298,14 @@ function classifyModeChainRoles(params: {
       egress_mode: egressLabel,
       main_mode_category: cat,
       travel_pattern: params.hasAmbiguousTokenOrDelimiter || params.hasUnresolvedToken ? 'PERLU_REVIEW' : 'MULTIMODA',
+      isMultimodalPublicTransport: false,
+      mainModeGroupLabel: formatMainModeCategoryLabel(cat),
+      public_transport_chain: [],
+      private_feeder_mode: accessLabel,
+      public_transport_feeder_mode: null,
+      public_transport_trunk_mode: null,
+      public_transport_transfer_mode: null,
+      private_egress_mode: egressLabel,
       primaryMainModeId: mainSeg.canonicalModeId,
       mainModeIds: [mainSeg.canonicalModeId],
       accessModeId: accessSegs[0]?.canonicalModeId ?? null,
@@ -1160,10 +1317,10 @@ function classifyModeChainRoles(params: {
   }
 
   // 2C. Unclear non-transit sequence (e.g. `Sepeda Motor -> Mobil Pribadi` or `Mobil -> Ojol` without transit context):
-  // Never blindly assume a private vehicle is a feeder without public transport context -> mark PERLU_REVIEW.
   const allAreFeederCandidates = segs.every((s) => FEEDER_ELIGIBLE_PRIVATE_OR_ON_DEMAND.has(s.canonicalModeId));
   segs.forEach((seg) => {
     seg.segmentRole = 'UNVERIFIED_ROLE';
+    seg.granularRole = 'UNVERIFIED_ROLE';
   });
 
   return {
@@ -1174,6 +1331,14 @@ function classifyModeChainRoles(params: {
     egress_mode: null,
     main_mode_category: 'AMBIGU_PERLU_REVIEW',
     travel_pattern: 'PERLU_REVIEW',
+    isMultimodalPublicTransport: false,
+    mainModeGroupLabel: 'Ambigu / Perlu Review',
+    public_transport_chain: [],
+    private_feeder_mode: null,
+    public_transport_feeder_mode: null,
+    public_transport_trunk_mode: null,
+    public_transport_transfer_mode: null,
+    private_egress_mode: null,
     primaryMainModeId: segs[0].canonicalModeId,
     mainModeIds: [],
     accessModeId: null,
@@ -1434,6 +1599,14 @@ export function parseRespondentModePlan(input: ParseRespondentModeInput): Respon
     travel_pattern: roleResult.travel_pattern,
     mode_classification_confidence: confidence,
     classification_reason: classificationReason,
+    isMultimodalPublicTransport: roleResult.isMultimodalPublicTransport,
+    mainModeGroupLabel: roleResult.mainModeGroupLabel,
+    public_transport_chain: roleResult.public_transport_chain,
+    private_feeder_mode: roleResult.private_feeder_mode,
+    public_transport_feeder_mode: roleResult.public_transport_feeder_mode,
+    public_transport_trunk_mode: roleResult.public_transport_trunk_mode,
+    public_transport_transfer_mode: roleResult.public_transport_transfer_mode,
+    private_egress_mode: roleResult.private_egress_mode,
     primaryMainModeId: roleResult.primaryMainModeId,
     mainModeIds: roleResult.mainModeIds,
     accessModeId: roleResult.accessModeId,
@@ -1457,7 +1630,7 @@ export function parseRespondentModePlan(input: ParseRespondentModeInput): Respon
 
 /**
  * Backward-compatibility hydrator for RespondentModePlan objects persisted in
- * IndexedDB prior to the Access/Main/Transfer/Egress classification upgrade.
+ * IndexedDB prior to the Access/Main/Transfer/Egress & granular 5-role classification upgrade.
  * Never throws on legacy snapshots missing normalized_mode_chain or role fields.
  */
 export function hydrateModePlanIfLegacy(modePlan: RespondentModePlan): RespondentModePlan {
@@ -1473,9 +1646,14 @@ export function hydrateModePlanIfLegacy(modePlan: RespondentModePlan): Responden
     typeof modePlan.mode_classification_confidence === 'string' &&
     typeof modePlan.classification_reason === 'string' &&
     typeof modePlan.primaryMainModeId === 'string' &&
+    typeof modePlan.isMultimodalPublicTransport === 'boolean' &&
+    Array.isArray(modePlan.public_transport_chain) &&
     Array.isArray(modePlan.mainModeIds) &&
     rawSegments.every(
-      (s) => typeof s.segmentRole === 'string' && typeof s.serviceCategory === 'string'
+      (s) =>
+        typeof s.segmentRole === 'string' &&
+        typeof s.granularRole === 'string' &&
+        typeof s.serviceCategory === 'string'
     );
 
   if (alreadyHydrated) {
@@ -1529,6 +1707,14 @@ export function hydrateModePlanIfLegacy(modePlan: RespondentModePlan): Responden
     travel_pattern: roleResult.travel_pattern,
     mode_classification_confidence: confidence,
     classification_reason: classificationReason,
+    isMultimodalPublicTransport: roleResult.isMultimodalPublicTransport,
+    mainModeGroupLabel: roleResult.mainModeGroupLabel,
+    public_transport_chain: roleResult.public_transport_chain,
+    private_feeder_mode: roleResult.private_feeder_mode,
+    public_transport_feeder_mode: roleResult.public_transport_feeder_mode,
+    public_transport_trunk_mode: roleResult.public_transport_trunk_mode,
+    public_transport_transfer_mode: roleResult.public_transport_transfer_mode,
+    private_egress_mode: roleResult.private_egress_mode,
     primaryMainModeId: roleResult.primaryMainModeId,
     mainModeIds: roleResult.mainModeIds,
     accessModeId: roleResult.accessModeId,

@@ -3,12 +3,18 @@ import type {
   NormalizedRespondentRow,
   OutputCalculationStatus,
   PersistedWorkspaceSnapshot,
+  RespondentQueueStatus,
   RouteGroup,
   RouteGroupResult,
+  RouteJobRecord,
 } from '../domain/types';
-import {isOfficialValidStatus} from '../automation/jobScheduler';
+import {
+  classifyRespondentQueueStatus,
+  isOfficialValidStatus,
+} from '../automation/jobScheduler';
 import {isPiiColumnName} from '../importers/masterImporter';
 import {
+  formatGranularRoleLabel,
   formatMainModeCategoryLabel,
   formatSegmentRoleLabel,
   getServiceCategoryForMode,
@@ -48,9 +54,13 @@ export const MASTER_OUTPUT_COLUMNS = [
   'Moda_Transfer',
   'Moda_Egress',
   'Kategori_Moda_Utama',
+  'Kelompok_Moda_Utama',
   'Pola_Perjalanan',
   'Confidence_Klasifikasi_Moda',
   'Alasan_Klasifikasi_Moda',
+  'Stasiun_Halte_Keberangkatan',
+  'Stasiun_Halte_Kedatangan',
+  'Status_Antrean',
 ] as const;
 
 export interface MappedRespondentOutput {
@@ -58,6 +68,7 @@ export interface MappedRespondentOutput {
   group: RouteGroup | null;
   result: RouteGroupResult | null;
   status: OutputCalculationStatus;
+  queueStatus: RespondentQueueStatus;
   outputFields: Record<(typeof MASTER_OUTPUT_COLUMNS)[number], string | number>;
 }
 
@@ -71,10 +82,46 @@ function roundMinutes(seconds: number | null | undefined): number | '' {
   return Math.round((seconds / 60) * 10) / 10;
 }
 
+function deriveTransitDepartureArrivalHubs(
+  result: RouteGroupResult | null,
+  modePlan: ReturnType<typeof hydrateModePlanIfLegacy>
+): {departureHub: string; arrivalHub: string} {
+  if (!result || result.segments.length === 0) {
+    return {departureHub: '', arrivalHub: ''};
+  }
+  const transitSegs = result.segments.filter((seg) => {
+    const planSeg = modePlan.segments.find((ps) => ps.segmentIndex === seg.segmentIndex);
+    const granular = seg.granularRole || planSeg?.granularRole;
+    if (
+      granular === 'PUBLIC_TRANSPORT_FEEDER' ||
+      granular === 'PUBLIC_TRANSPORT_TRUNK' ||
+      granular === 'PUBLIC_TRANSPORT_TRANSFER'
+    ) {
+      return true;
+    }
+    const cat = seg.serviceCategory || planSeg?.serviceCategory || getServiceCategoryForMode(seg.canonicalModeId);
+    return (
+      cat === 'RAIL_MASS_TRANSIT' ||
+      cat === 'BRT_BUS_TRANSIT' ||
+      cat === 'PUBLIC_FEEDER_PARATRANSIT'
+    );
+  });
+  if (transitSegs.length === 0) {
+    return {departureHub: '', arrivalHub: ''};
+  }
+  const firstTransit = transitSegs[0];
+  const lastTransit = transitSegs[transitSegs.length - 1];
+  return {
+    departureHub: firstTransit.originLabel || '',
+    arrivalHub: lastTransit.destinationLabel || lastTransit.transferHubName || '',
+  };
+}
+
 export function resolveRowExportOutput(params: {
   row: NormalizedRespondentRow;
   group: RouteGroup | null;
   result: RouteGroupResult | null;
+  job?: RouteJobRecord | null;
 }): MappedRespondentOutput {
   const {row, group, result} = params;
 
@@ -149,16 +196,28 @@ export function resolveRowExportOutput(params: {
     }
   }
 
+  const queueStatus = classifyRespondentQueueStatus({
+    row: hydratedRow,
+    group,
+    job: params.job || null,
+    result,
+  });
+
   const reason =
     result?.humanReason ||
     group?.ineligibleReason ||
     row.geoResolution.reviewReason ||
     modePlan.reviewReason ||
     (status === 'BELUM_DIPROSES'
-      ? 'Belum dihitung (menunggu eksekusi batch).'
+      ? queueStatus === 'QUEUED' || queueStatus === 'CLASSIFIED_READY'
+        ? 'Terklasifikasi siap & masuk antrean perhitungan otomatis (QUEUED).'
+        : 'Belum dihitung (menunggu eksekusi batch).'
       : 'Menunggu review.');
 
   const normalizedChainStr = (modePlan.normalized_mode_chain || []).join(' -> ');
+  const {departureHub, arrivalHub} = deriveTransitDepartureArrivalHubs(result, modePlan);
+  const mainModeGroupLabel =
+    modePlan.mainModeGroupLabel || formatMainModeCategoryLabel(modePlan.main_mode_category);
 
   const outputFields: Record<(typeof MASTER_OUTPUT_COLUMNS)[number], string | number> = {
     ID_Rute_Grup: row.routeGroupId || '',
@@ -188,9 +247,13 @@ export function resolveRowExportOutput(params: {
     Moda_Transfer: scrubSensitiveText(modePlan.transfer_mode || ''),
     Moda_Egress: scrubSensitiveText(modePlan.egress_mode || ''),
     Kategori_Moda_Utama: formatMainModeCategoryLabel(modePlan.main_mode_category),
+    Kelompok_Moda_Utama: mainModeGroupLabel,
     Pola_Perjalanan: modePlan.travel_pattern,
     Confidence_Klasifikasi_Moda: modePlan.mode_classification_confidence,
     Alasan_Klasifikasi_Moda: scrubSensitiveText(modePlan.classification_reason || ''),
+    Stasiun_Halte_Keberangkatan: scrubSensitiveText(departureHub),
+    Stasiun_Halte_Kedatangan: scrubSensitiveText(arrivalHub),
+    Status_Antrean: queueStatus,
   };
 
   return {
@@ -198,6 +261,7 @@ export function resolveRowExportOutput(params: {
     group,
     result,
     status,
+    queueStatus,
     outputFields,
   };
 }
@@ -328,7 +392,8 @@ export function buildMasterResultWorkbook(
   const mappedRows: MappedRespondentOutput[] = snapshot.rows.map((row) => {
     const group = groupById.get(row.routeGroupId) || null;
     const result = snapshot.results[row.routeFingerprint] || null;
-    return resolveRowExportOutput({row, group, result});
+    const job = snapshot.jobs[row.routeGroupId] || null;
+    return resolveRowExportOutput({row, group, result, job});
   });
 
   const kmCols = new Set([
@@ -563,6 +628,7 @@ export function buildMasterResultWorkbook(
         (ps) => ps.segmentIndex === seg.segmentIndex
       );
       const segRole = seg.segmentRole ?? matchedPlanSeg?.segmentRole ?? null;
+      const segGranularRole = seg.granularRole ?? matchedPlanSeg?.granularRole ?? null;
       const segCategory =
         seg.serviceCategory ??
         matchedPlanSeg?.serviceCategory ??
@@ -584,7 +650,9 @@ export function buildMasterResultWorkbook(
         seg.segmentIndex,
         seg.rawModeText,
         seg.canonicalModeId,
-        formatSegmentRoleLabel(segRole),
+        segGranularRole
+          ? `${formatSegmentRoleLabel(segRole)} (${formatGranularRoleLabel(segGranularRole)})`
+          : formatSegmentRoleLabel(segRole),
         segCategory,
         seg.serviceNameObserved || '',
         seg.agencyNameObserved || '',

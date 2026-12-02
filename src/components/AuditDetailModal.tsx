@@ -4,6 +4,7 @@ import type {ApprovedEmissionFactor, ModeSegmentRole} from '../domain/types';
 import type {MappedRespondentOutput} from '../exporters/masterExporter';
 import {
   formatConfidenceLabel,
+  formatGranularRoleLabel,
   formatMainModeCategoryLabel,
   formatSegmentRoleLabel,
   formatServiceVerificationLabel,
@@ -51,7 +52,7 @@ export function AuditDetailModal({
 
   if (!item) return null;
 
-  const {row, result, status, outputFields} = item;
+  const {row, result, status, queueStatus, outputFields} = item;
   const modePlan = hydrateModePlanIfLegacy(row.modePlan);
   const audit = result?.selectionAudit;
   const distVal = result?.distanceValidation;
@@ -61,6 +62,7 @@ export function AuditDetailModal({
     ? result!.segments.map((seg) => {
         const planSeg = modePlan.segments.find((ps) => ps.segmentIndex === seg.segmentIndex);
         const role = seg.segmentRole ?? planSeg?.segmentRole ?? null;
+        const granularRole = seg.granularRole ?? planSeg?.granularRole ?? null;
         const serviceCategory =
           seg.serviceCategory ??
           planSeg?.serviceCategory ??
@@ -76,6 +78,7 @@ export function AuditDetailModal({
           agencyLabel: seg.agencyNameObserved,
           serviceCategory,
           segmentRole: role,
+          granularRole,
           originLabel: seg.originLabel,
           originPlaceId: seg.originPlaceId || null,
           destinationLabel: seg.destinationLabel,
@@ -101,6 +104,7 @@ export function AuditDetailModal({
           agencyLabel: null,
           serviceCategory: ps.serviceCategory,
           segmentRole: ps.segmentRole,
+          granularRole: ps.granularRole ?? null,
           originLabel:
             ps.segmentIndex === 1
               ? row.geoResolution.normalizedQuery || row.geoResolution.originRawCombined || 'Titik asal responden'
@@ -122,6 +126,34 @@ export function AuditDetailModal({
           errorMessage: null,
         };
       });
+
+  const verificationSummary = (() => {
+    if (!result) {
+      return row.geoResolution.isBlockedPlaceholder || row.geoResolution.precisionClass === 'UNRESOLVED'
+        ? 'TIDAK_LAYAK_API (Asal kosong/tidak spesifik)'
+        : modePlan.decisionCategory === 'AMBIGUOUS'
+          ? 'PERLU_REVIEW (Moda ambigu/konflik)'
+          : 'SIAP_EKSEKUSI_API (Belum dihitung)';
+    }
+    if (result.status === 'TRANSFER_BELUM_TERVERIFIKASI') return 'TRANSFER_BELUM_TERVERIFIKASI';
+    if (result.status === 'SERVICE_UNVERIFIED') return 'SERVICE_UNVERIFIED';
+    if (result.status === 'OUTLIER_JARAK') return 'OUTLIER_JARAK (Anomali geodesik)';
+    if (result.status === 'BERHASIL_DENGAN_PROKSI') return 'TERVERIFIKASI_DENGAN_PROKSI';
+    if (result.status === 'SIMULASI_BUKAN_HASIL_VALID') return 'SIMULASI_DRY_RUN (Belum verifikasi live)';
+    if (result.distanceValidation && !result.distanceValidation.chainValid) return 'RANTAI_TIDAK_KONTINU';
+    return 'TERVERIFIKASI_LAYANAN_DAN_TRANSFER';
+  })();
+
+  const departureHubDisplay =
+    String(outputFields.Stasiun_Halte_Keberangkatan || '') ||
+    (modePlan.public_transport_chain && modePlan.public_transport_chain.length > 0
+      ? 'Ditentukan otomatis saat eksekusi rute'
+      : '— (Non-transit)');
+  const arrivalHubDisplay =
+    String(outputFields.Stasiun_Halte_Kedatangan || '') ||
+    (modePlan.public_transport_chain && modePlan.public_transport_chain.length > 0
+      ? 'Ditentukan otomatis saat eksekusi rute'
+      : '— (Non-transit)');
 
   return (
     <div
@@ -188,20 +220,26 @@ export function AuditDetailModal({
             </div>
           )}
 
-          {/* Key Output Summary Grid */}
+          {/* Key Output Summary Grid (includes fields #13, #14, #15) */}
           <div className="grid grid-cols-2 gap-4 border-b border-slate-100 pb-4 sm:grid-cols-4">
             <div className="min-w-0">
-              <div className="text-slate-500">Status Akhir</div>
+              <div className="text-slate-500">Status Perhitungan &amp; Antrean</div>
               <div className="mt-0.5 break-all font-mono text-[11px] font-semibold leading-snug text-slate-900">
                 {status}
               </div>
+              <div className="mt-0.5 font-mono text-[10px] font-medium text-[#1E3A8A]">
+                Antrean: {queueStatus}
+              </div>
             </div>
             <div>
-              <div className="text-slate-500">Jarak Resmi</div>
+              <div className="text-slate-500">Total Jarak Resmi</div>
               <div className="mt-0.5 font-mono font-semibold text-slate-900 tabular-nums">
                 {outputFields.Jarak_Total_km !== ''
                   ? `${Number(outputFields.Jarak_Total_km).toFixed(2)} km (${outputFields.Jarak_Total_m} m)`
                   : 'Kosong (tanpa jarak palsu)'}
+              </div>
+              <div className="font-mono text-[10px] text-slate-400">
+                Verifikasi: {verificationSummary}
               </div>
             </div>
             <div>
@@ -248,7 +286,7 @@ export function AuditDetailModal({
                       className={`rounded-md border px-2.5 py-1.5 ${segmentRoleToneClass(seg.segmentRole)}`}
                     >
                       <div className="text-[10px] font-semibold tracking-wide uppercase opacity-80">
-                        Segmen {seg.segmentIndex} · {formatSegmentRoleLabel(seg.segmentRole)}
+                        Segmen {seg.segmentIndex} · {formatGranularRoleLabel(seg.granularRole)}
                       </div>
                       <div className="text-xs font-bold">{seg.canonicalLabel}</div>
                     </div>
@@ -260,7 +298,7 @@ export function AuditDetailModal({
               </div>
             )}
 
-            {/* All 10 separated classification fields in clear Indonesian */}
+            {/* Complete classification fields (#1..#8) */}
             <dl className="grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2">
               <div>
                 <dt className="text-[11px] font-medium text-slate-500">Moda Mentah Responden</dt>
@@ -280,18 +318,33 @@ export function AuditDetailModal({
               </div>
               <div>
                 <dt className="text-[11px] font-medium text-slate-500">
-                  Moda Pengumpan (Access / Feeder)
+                  Feeder / Access Mode (Pribadi &amp; Umum)
                 </dt>
                 <dd className="mt-0.5 font-medium text-slate-900">
-                  {modePlan.access_mode || <span className="font-normal text-slate-400">Tidak ada</span>}
+                  {modePlan.private_feeder_mode && (
+                    <div>Pribadi (Private Feeder): {modePlan.private_feeder_mode}</div>
+                  )}
+                  {modePlan.public_transport_feeder_mode && (
+                    <div>Angkutan Umum (Public Feeder): {modePlan.public_transport_feeder_mode}</div>
+                  )}
+                  {!modePlan.private_feeder_mode && !modePlan.public_transport_feeder_mode && (
+                    <span className="font-normal text-slate-400">
+                      {modePlan.access_mode || 'Tidak ada'}
+                    </span>
+                  )}
                 </dd>
               </div>
               <div>
-                <dt className="text-[11px] font-medium text-slate-500">Moda Utama</dt>
+                <dt className="text-[11px] font-medium text-slate-500">
+                  Moda Utama &amp; Kelompok Kategori
+                </dt>
                 <dd className="mt-0.5 font-bold text-[#1E3A8A]">
                   {modePlan.main_mode || (
                     <span className="font-medium text-rose-700">Perlu Review (Belum Ditetapkan)</span>
                   )}
+                  <div className="mt-0.5 text-[11px] font-semibold text-slate-700">
+                    {modePlan.mainModeGroupLabel || formatMainModeCategoryLabel(modePlan.main_mode_category)}
+                  </div>
                 </dd>
               </div>
               <div>
@@ -299,29 +352,38 @@ export function AuditDetailModal({
                   Moda Transfer / Lanjutan
                 </dt>
                 <dd className="mt-0.5 font-medium text-slate-900">
-                  {modePlan.transfer_mode || <span className="font-normal text-slate-400">Tidak ada</span>}
+                  {modePlan.public_transport_transfer_mode || modePlan.transfer_mode || (
+                    <span className="font-normal text-slate-400">Tidak ada</span>
+                  )}
                 </dd>
               </div>
               <div>
                 <dt className="text-[11px] font-medium text-slate-500">Moda Akhir (Egress)</dt>
                 <dd className="mt-0.5 font-medium text-slate-900">
-                  {modePlan.egress_mode || <span className="font-normal text-slate-400">Tidak ada</span>}
+                  {modePlan.private_egress_mode || modePlan.egress_mode || (
+                    <span className="font-normal text-slate-400">Tidak ada</span>
+                  )}
                 </dd>
               </div>
               <div>
-                <dt className="text-[11px] font-medium text-slate-500">Kategori Moda Utama</dt>
-                <dd className="mt-0.5 font-semibold text-slate-900">
-                  {formatMainModeCategoryLabel(modePlan.main_mode_category)}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-[11px] font-medium text-slate-500">Pola Perjalanan</dt>
+                <dt className="text-[11px] font-medium text-slate-500">
+                  Rangkaian Angkutan Umum (Public Transport Chain)
+                </dt>
                 <dd className="mt-0.5 font-medium text-slate-900">
-                  {formatTravelPatternLabel(modePlan.travel_pattern)}
+                  {modePlan.public_transport_chain && modePlan.public_transport_chain.length > 0
+                    ? modePlan.public_transport_chain.join(' → ')
+                    : '—'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] font-medium text-slate-500">Pola &amp; Keyakinan</dt>
+                <dd className="mt-0.5 font-medium text-slate-900">
+                  {formatTravelPatternLabel(modePlan.travel_pattern)} ·{' '}
+                  {formatConfidenceLabel(modePlan.mode_classification_confidence)}
                 </dd>
               </div>
               <div className="sm:col-span-2">
-                <dt className="text-[11px] font-medium text-slate-500">Alasan Klasifikasi</dt>
+                <dt className="text-[11px] font-medium text-slate-500">Alasan Keputusan Klasifikasi</dt>
                 <dd className="mt-0.5 leading-relaxed text-slate-800">
                   {modePlan.classification_reason}
                 </dd>
@@ -364,6 +426,14 @@ export function AuditDetailModal({
                 <dd className="inline text-slate-800">
                   {String(outputFields.Titik_Asal_Terpakai) || 'Tidak dikirim ke API'}
                 </dd>
+              </div>
+              <div>
+                <dt className="inline text-slate-400">Stasiun / Halte Keberangkatan: </dt>
+                <dd className="inline font-medium text-slate-900">{departureHubDisplay}</dd>
+              </div>
+              <div>
+                <dt className="inline text-slate-400">Stasiun / Halte Kedatangan: </dt>
+                <dd className="inline font-medium text-slate-900">{arrivalHubDisplay}</dd>
               </div>
               {result?.resolvedOrigin && (
                 <>
@@ -430,7 +500,10 @@ export function AuditDetailModal({
                           )}
                         </td>
                         <td className="px-3 py-2 font-medium text-slate-800">
-                          {formatSegmentRoleLabel(seg.segmentRole)}
+                          <div>{formatGranularRoleLabel(seg.granularRole)}</div>
+                          <div className="text-[10px] font-normal text-slate-500">
+                            {formatSegmentRoleLabel(seg.segmentRole)}
+                          </div>
                         </td>
                         <td className="px-3 py-2 text-slate-700">
                           <div>

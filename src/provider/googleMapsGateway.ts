@@ -61,12 +61,39 @@ export function scrubSensitiveText(input: string): string {
     .replace(/(?:\+62|62|0)8[1-9][0-9\-.\s]{7,13}/g, '[REDACTED_PHONE]');
 }
 
+export type ProviderServiceHint = 'PLACES_API_NEW' | 'ROUTES_API_V2' | 'ROUTE_MATRIX_V2';
+
+const ALL_PROVIDER_ERROR_CATEGORIES = new Set<string>([
+  'KEY_INVALID',
+  'AUTHENTICATION',
+  'API_NOT_ENABLED',
+  'PERMISSION',
+  'BILLING_DISABLED',
+  'BILLING',
+  'PROJECT_CONFIGURATION_ERROR',
+  'QUOTA_EXCEEDED',
+  'QUOTA',
+  'RATE_LIMITED',
+  'RATE_LIMIT',
+  'NETWORK_TEMPORARY_ERROR',
+  'NETWORK_TIMEOUT',
+  'INVALID_REQUEST',
+  'ROUTE_NOT_FOUND',
+  'NO_ROUTE',
+  'MODE_UNSUPPORTED',
+  'SERVICE_UNVERIFIED',
+  'UNKNOWN_PROVIDER_ERROR',
+  'INTERNAL_PROVIDER_ERROR',
+]);
+
 export class ProviderGatewayError extends Error {
   public readonly category: ProviderErrorCategory;
   public readonly httpStatus?: number;
   public readonly retryable: boolean;
   public readonly pauseBatchImmediately: boolean;
   public readonly userActionHint: string;
+  public readonly serviceHint: ProviderServiceHint | null;
+  public readonly failoverSwitchedToSlotId: ApiSlotId | null;
 
   constructor(params: {
     category: ProviderErrorCategory;
@@ -75,11 +102,15 @@ export class ProviderGatewayError extends Error {
     retryable?: boolean;
     pauseBatchImmediately?: boolean;
     userActionHint?: string;
+    serviceHint?: ProviderServiceHint | null;
+    failoverSwitchedToSlotId?: ApiSlotId | null;
   }) {
     super(scrubSensitiveText(params.message));
     this.name = 'ProviderGatewayError';
     this.category = params.category;
     this.httpStatus = params.httpStatus;
+    this.serviceHint = params.serviceHint ?? null;
+    this.failoverSwitchedToSlotId = params.failoverSwitchedToSlotId ?? null;
 
     const defaultPause =
       params.category === 'KEY_INVALID' ||
@@ -90,7 +121,8 @@ export class ProviderGatewayError extends Error {
       params.category === 'BILLING' ||
       params.category === 'PROJECT_CONFIGURATION_ERROR' ||
       params.category === 'QUOTA_EXCEEDED' ||
-      params.category === 'QUOTA';
+      params.category === 'QUOTA' ||
+      params.category === 'SERVICE_UNVERIFIED';
     const defaultRetryable =
       params.category === 'RATE_LIMITED' ||
       params.category === 'RATE_LIMIT' ||
@@ -100,44 +132,56 @@ export class ProviderGatewayError extends Error {
 
     this.pauseBatchImmediately = params.pauseBatchImmediately ?? defaultPause;
     this.retryable = params.retryable ?? defaultRetryable;
-    this.userActionHint = params.userActionHint ?? buildUserActionHint(params.category);
+    this.userActionHint = params.userActionHint ?? buildUserActionHint(params.category, this.serviceHint);
   }
 }
 
-export function buildUserActionHint(category: ProviderErrorCategory): string {
+export function buildUserActionHint(
+  category: ProviderErrorCategory,
+  serviceHint?: ProviderServiceHint | null
+): string {
   switch (category) {
     case 'KEY_INVALID':
     case 'AUTHENTICATION':
-      return 'KEY_INVALID: API key pada slot aktif tidak valid atau belum terkonfigurasi di secret server. Periksa variabel lingkungan backend, klik Uji Koneksi di Pengaturan, lalu lanjutkan batch.';
+      return 'KEY_INVALID: API key pada slot aktif tidak valid atau belum terkonfigurasi di secret server. Periksa secret backend, klik Uji Koneksi di Pengaturan, lalu lanjutkan batch.';
     case 'API_NOT_ENABLED':
-    case 'PERMISSION':
-      return 'API_NOT_ENABLED: Places API (New) atau Routes API v2 belum diaktifkan pada Google Cloud project ini. Aktifkan kedua API tersebut di Google Cloud Console lalu Uji Koneksi.';
+    case 'PERMISSION': {
+      const apiLabel =
+        serviceHint === 'PLACES_API_NEW'
+          ? 'Places API (New)'
+          : serviceHint === 'ROUTES_API_V2' || serviceHint === 'ROUTE_MATRIX_V2'
+            ? 'Routes API v2'
+            : 'Places API (New) atau Routes API v2';
+      return `API_NOT_ENABLED: ${apiLabel} belum diaktifkan pada Google Cloud project ini. Aktifkan ${apiLabel} di Google Cloud Console lalu jalankan Uji Koneksi.`;
+    }
     case 'BILLING_DISABLED':
     case 'BILLING':
       return 'BILLING_DISABLED: Billing belum aktif pada Google Cloud project ini. Aktifkan billing atau ganti ke slot project lain secara manual di Pengaturan — hasil selesai tetap aman.';
     case 'PROJECT_CONFIGURATION_ERROR':
-      return 'PROJECT_CONFIGURATION_ERROR: Pembatasan key/IP/referrer atau konfigurasi Google Cloud project menolak permintaan server proxy. Periksa API key restrictions (jangan pasang HTTP referrer restriction pada key server).';
+      return 'PROJECT_CONFIGURATION_ERROR: Pembatasan key/IP/referrer atau konfigurasi Google Cloud project menolak permintaan server proxy. Pastikan key server tidak memakai HTTP referrer restriction dan mengizinkan Places API (New) & Routes API.';
     case 'QUOTA_EXCEEDED':
     case 'QUOTA':
-      return 'QUOTA_EXCEEDED: Kuota Google Maps Platform pada project slot ini habis. Sistem menjeda batch tanpa rotasi otomatis; ganti slot project berbeda secara manual di Pengaturan atau tunggu pemulihan kuota.';
+      return 'QUOTA_EXCEEDED: Kuota Google Maps Platform pada project slot ini habis. Sistem menjeda batch tanpa rotasi otomatis; tunggu pemulihan kuota atau pilih slot project berbeda secara sah di Pengaturan.';
     case 'RATE_LIMITED':
     case 'RATE_LIMIT':
-      return 'RATE_LIMITED: Batas QPS tercapai. Sistem menerapkan jeda backoff eksponensial pada slot yang sama (tanpa rotasi key otomatis). Kurangi Max Concurrency jika perlu.';
-    case 'NETWORK_TEMPORARY_ERROR':
+      return 'RATE_LIMITED: Batas laju QPS tercapai. Sistem menerapkan backoff pada slot yang sama (tanpa rotasi key otomatis); lanjutkan batch atau turunkan Max Concurrency.';
     case 'NETWORK_TIMEOUT':
-      return 'NETWORK_TEMPORARY_ERROR: Gangguan jaringan/timeout sementara ke server Google Maps Platform. Pekerjaan dapat dilanjutkan aman dari checkpoint terakhir.';
+      return 'NETWORK_TIMEOUT: Permintaan ke server Google Maps melebihi batas waktu. Progres aman di checkpoint dan antrean dapat dilanjutkan otomatis.';
+    case 'NETWORK_TEMPORARY_ERROR':
+      return 'NETWORK_TEMPORARY_ERROR: Gangguan jaringan sementara ke server Google Maps Platform. Pekerjaan dapat dilanjutkan aman dari checkpoint terakhir.';
+    case 'INTERNAL_PROVIDER_ERROR':
+      return 'INTERNAL_PROVIDER_ERROR: Server Google Maps Platform mengalami gangguan sementara (5xx). Progres aman di checkpoint dan dapat dilanjutkan.';
     case 'INVALID_REQUEST':
-      return 'INVALID_REQUEST: Parameter lokasi atau moda ditolak oleh Google Maps Platform. Periksa lokasi asal pada daftar Perlu Review.';
+      return 'INVALID_REQUEST: Parameter lokasi asal, tujuan, atau moda ditolak Google Maps Platform. Grup ini ditandai tanpa menghentikan antrean lain.';
     case 'ROUTE_NOT_FOUND':
     case 'NO_ROUTE':
       return 'ROUTE_NOT_FOUND: Google Maps Routes API tidak menemukan rute jaringan valid untuk moda dan pasangan asal-tujuan ini.';
     case 'MODE_UNSUPPORTED':
       return 'MODE_UNSUPPORTED: Moda responden tidak didukung pada jaringan rute provider untuk pasangan lokasi ini.';
     case 'SERVICE_UNVERIFIED':
-      return 'SERVICE_UNVERIFIED: Provider mengembalikan rute transit generik tanpa bukti operator/koridor yang sesuai moda responden.';
+      return 'SERVICE_UNVERIFIED: Layanan API slot belum terverifikasi atau rute transit generik belum terbukti sesuai moda responden.';
     case 'UNKNOWN_PROVIDER_ERROR':
-    case 'INTERNAL_PROVIDER_ERROR':
-      return 'UNKNOWN_PROVIDER_ERROR: Terjadi gangguan sementara/tidak dikenal pada server Google Maps Platform. Coba lanjutkan beberapa saat lagi.';
+      return 'UNKNOWN_PROVIDER_ERROR: Terjadi error tidak dikenal dari Google Maps Platform. Periksa status layanan atau log server.';
   }
 }
 
@@ -145,28 +189,32 @@ export function classifyProviderError(params: {
   httpStatus?: number;
   errorCode?: string;
   message?: string;
+  service?: ProviderServiceHint | null;
+  retryable?: boolean;
+  pauseBatchImmediately?: boolean;
+  failoverSwitchedToSlotId?: ApiSlotId | null;
 }): ProviderGatewayError {
   const status = params.httpStatus;
   const codeUpper = (params.errorCode || '').toUpperCase().trim();
   const raw = `${params.errorCode || ''} ${params.message || ''}`.toLowerCase();
+  const inferredService: ProviderServiceHint | null =
+    params.service ??
+    (raw.includes('places api') || raw.includes('places.googleapis.com')
+      ? 'PLACES_API_NEW'
+      : raw.includes('routes api') || raw.includes('routes.googleapis.com')
+        ? 'ROUTES_API_V2'
+        : null);
 
-  // Direct backend classification passthrough
-  if (
-    codeUpper === 'KEY_INVALID' ||
-    codeUpper === 'API_NOT_ENABLED' ||
-    codeUpper === 'BILLING_DISABLED' ||
-    codeUpper === 'PROJECT_CONFIGURATION_ERROR' ||
-    codeUpper === 'QUOTA_EXCEEDED' ||
-    codeUpper === 'RATE_LIMITED' ||
-    codeUpper === 'NETWORK_TEMPORARY_ERROR' ||
-    codeUpper === 'INVALID_REQUEST' ||
-    codeUpper === 'ROUTE_NOT_FOUND' ||
-    codeUpper === 'UNKNOWN_PROVIDER_ERROR'
-  ) {
+  // Direct backend classification passthrough for ALL valid ProviderErrorCategory values
+  if (ALL_PROVIDER_ERROR_CATEGORIES.has(codeUpper)) {
     return new ProviderGatewayError({
       category: codeUpper as ProviderErrorCategory,
       httpStatus: status,
       message: params.message || codeUpper,
+      serviceHint: inferredService,
+      retryable: params.retryable,
+      pauseBatchImmediately: params.pauseBatchImmediately,
+      failoverSwitchedToSlotId: params.failoverSwitchedToSlotId,
     });
   }
 
@@ -179,6 +227,8 @@ export function classifyProviderError(params: {
       category: 'BILLING_DISABLED',
       httpStatus: status,
       message: params.message || 'Billing belum aktif pada Google Cloud project.',
+      serviceHint: inferredService,
+      failoverSwitchedToSlotId: params.failoverSwitchedToSlotId,
     });
   }
 
@@ -193,6 +243,24 @@ export function classifyProviderError(params: {
       category: 'KEY_INVALID',
       httpStatus: status,
       message: params.message || 'API key Google Maps tidak valid atau belum terkonfigurasi di server.',
+      serviceHint: inferredService,
+      failoverSwitchedToSlotId: params.failoverSwitchedToSlotId,
+    });
+  }
+
+  if (
+    raw.includes('rate_limit') ||
+    raw.includes('rate limit') ||
+    raw.includes('too many requests') ||
+    raw.includes('over_query_limit') ||
+    raw.includes('per second') ||
+    raw.includes('qps')
+  ) {
+    return new ProviderGatewayError({
+      category: 'RATE_LIMITED',
+      httpStatus: status,
+      message: params.message || 'Batas laju permintaan (rate limit) tercapai.',
+      serviceHint: inferredService,
     });
   }
 
@@ -206,20 +274,16 @@ export function classifyProviderError(params: {
       category: 'QUOTA_EXCEEDED',
       httpStatus: status,
       message: params.message || 'Kuota Google Maps API habis.',
+      serviceHint: inferredService,
     });
   }
 
-  if (
-    status === 429 ||
-    raw.includes('rate_limit') ||
-    raw.includes('resource_exhausted') ||
-    raw.includes('too many requests') ||
-    raw.includes('over_query_limit')
-  ) {
+  if (status === 429 || raw.includes('resource_exhausted')) {
     return new ProviderGatewayError({
       category: 'RATE_LIMITED',
       httpStatus: status,
       message: params.message || 'Batas laju permintaan (rate limit) tercapai.',
+      serviceHint: inferredService,
     });
   }
 
@@ -227,12 +291,17 @@ export function classifyProviderError(params: {
     raw.includes('not been used in project') ||
     raw.includes('api is not enabled') ||
     raw.includes('service_disabled') ||
-    raw.includes('access_not_configured')
+    raw.includes('access_not_configured') ||
+    raw.includes('accessnotconfigured')
   ) {
     return new ProviderGatewayError({
       category: 'API_NOT_ENABLED',
       httpStatus: status,
-      message: params.message || 'Places API (New) atau Routes API v2 belum aktif di Google Cloud project.',
+      message:
+        params.message ||
+        `${inferredService === 'PLACES_API_NEW' ? 'Places API (New)' : inferredService === 'ROUTES_API_V2' ? 'Routes API v2' : 'Places API / Routes API'} belum aktif di Google Cloud project.`,
+      serviceHint: inferredService,
+      failoverSwitchedToSlotId: params.failoverSwitchedToSlotId,
     });
   }
 
@@ -247,24 +316,57 @@ export function classifyProviderError(params: {
       category: 'PROJECT_CONFIGURATION_ERROR',
       httpStatus: status,
       message: params.message || 'Konfigurasi/pembatasan API key pada Google Cloud project menolak permintaan server.',
+      serviceHint: inferredService,
+      failoverSwitchedToSlotId: params.failoverSwitchedToSlotId,
     });
   }
 
   if (
     status === 408 ||
-    status === 502 ||
-    status === 503 ||
     status === 504 ||
+    raw.includes('timeouterror') ||
+    raw.includes('aborterror') ||
+    raw.includes('timed out') ||
     raw.includes('timeout') ||
     raw.includes('deadline_exceeded') ||
-    raw.includes('abort') ||
+    raw.includes('abort')
+  ) {
+    return new ProviderGatewayError({
+      category: 'NETWORK_TIMEOUT',
+      httpStatus: status,
+      message: params.message || 'Permintaan jaringan ke provider melebihi batas waktu (timeout).',
+      serviceHint: inferredService,
+    });
+  }
+
+  if (
     raw.includes('failed to fetch') ||
-    raw.includes('networkerror')
+    raw.includes('networkerror') ||
+    raw.includes('econnreset') ||
+    raw.includes('enotfound') ||
+    raw.includes('fetch failed')
   ) {
     return new ProviderGatewayError({
       category: 'NETWORK_TEMPORARY_ERROR',
       httpStatus: status,
-      message: params.message || 'Permintaan jaringan ke provider mengalami gangguan/timeout sementara.',
+      message: params.message || 'Gangguan jaringan sementara saat menghubungi provider.',
+      serviceHint: inferredService,
+    });
+  }
+
+  if (
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    raw.includes('internal') ||
+    raw.includes('unavailable') ||
+    raw.includes('backend_error')
+  ) {
+    return new ProviderGatewayError({
+      category: 'INTERNAL_PROVIDER_ERROR',
+      httpStatus: status,
+      message: params.message || `Gangguan sementara server provider (HTTP ${status || 503}).`,
+      serviceHint: inferredService,
     });
   }
 
@@ -275,6 +377,7 @@ export function classifyProviderError(params: {
       retryable: false,
       pauseBatchImmediately: false,
       message: params.message || 'Tidak ditemukan rute valid pada jaringan provider.',
+      serviceHint: inferredService,
     });
   }
 
@@ -285,6 +388,7 @@ export function classifyProviderError(params: {
       retryable: false,
       pauseBatchImmediately: false,
       message: params.message || 'Permintaan rute tidak valid.',
+      serviceHint: inferredService,
     });
   }
 
@@ -292,6 +396,7 @@ export function classifyProviderError(params: {
     category: 'UNKNOWN_PROVIDER_ERROR',
     httpStatus: status,
     message: params.message || `Kesalahan provider tidak dikenal (HTTP ${status || 'N/A'}).`,
+    serviceHint: inferredService,
   });
 }
 
@@ -319,6 +424,8 @@ export interface ComputeRoutesRequest {
   expectedCanonicalModeId: CanonicalModeId;
   departureProfile: DepartureTimeProfile;
   regionHint?: {kecamatan: string; kotaKabupaten: string};
+  routeGroupId?: string;
+  segmentId?: string;
 }
 
 export interface ComputeRoutesResponse {
@@ -350,6 +457,7 @@ export interface RouteProviderGateway {
   resolvePlace(params: {
     query: string;
     expectedPrecision: OriginPrecisionClass;
+    routeGroupId?: string;
   }): Promise<{place: CanonicalPlace; physicalRequests: number}>;
   computeRoutes(req: ComputeRoutesRequest): Promise<ComputeRoutesResponse>;
   computeMatrix(req: ComputeMatrixRequest): Promise<ComputeMatrixResponse>;
@@ -368,12 +476,22 @@ function parseDurationSeconds(durationStr: unknown): number | null {
   return null;
 }
 
+function makeClientTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return undefined;
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
+}
+
 export class ServerProxyMapsGateway implements RouteProviderGateway {
   public readonly mode = 'SERVER_PROXY' as const;
   private readonly baseUrl: string;
+  private readonly requestTimeoutMs: number;
 
-  constructor(baseUrl = '') {
+  constructor(baseUrl = '', options: {requestTimeoutMs?: number} = {}) {
     this.baseUrl = baseUrl;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 25000;
   }
 
   async healthCheck(): Promise<ProviderHealthStatus> {
@@ -633,22 +751,36 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
   async resolvePlace(params: {
     query: string;
     expectedPrecision: OriginPrecisionClass;
+    routeGroupId?: string;
   }): Promise<{place: CanonicalPlace; physicalRequests: number}> {
     let resp: Response;
     try {
       resp = await fetch(`${this.baseUrl}/api/maps/places-search`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({textQuery: params.query}),
+        body: JSON.stringify({
+          textQuery: params.query,
+          routeGroupId: params.routeGroupId,
+        }),
+        signal: makeClientTimeoutSignal(this.requestTimeoutMs),
       });
     } catch (err) {
+      const msg = err instanceof Error ? `${err.name}: ${err.message}` : 'Network error during place resolution';
       throw classifyProviderError({
-        message: err instanceof Error ? err.message : 'Network error during place resolution',
+        message: msg,
+        service: 'PLACES_API_NEW',
       });
     }
 
     const payload = (await resp.json().catch(() => ({}))) as {
-      error?: {code?: string; message?: string};
+      error?: {
+        code?: string;
+        service?: ProviderServiceHint;
+        retryable?: boolean;
+        pauseQueueImmediately?: boolean;
+        message?: string;
+        failoverSwitchedToSlotId?: ApiSlotId | null;
+      };
       place?: {
         id: string;
         displayName?: string;
@@ -663,6 +795,10 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
         httpStatus: resp.status,
         errorCode: payload.error?.code,
         message: payload.error?.message || `HTTP ${resp.status}`,
+        service: payload.error?.service ?? 'PLACES_API_NEW',
+        retryable: payload.error?.retryable,
+        pauseBatchImmediately: payload.error?.pauseQueueImmediately,
+        failoverSwitchedToSlotId: payload.error?.failoverSwitchedToSlotId ?? null,
       });
     }
 
@@ -671,6 +807,7 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
         category: 'NO_ROUTE',
         retryable: false,
         pauseBatchImmediately: false,
+        serviceHint: 'PLACES_API_NEW',
         message: `Lokasi "${params.query}" tidak ditemukan oleh Google Places API.`,
       });
     }
@@ -699,6 +836,8 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
+          routeGroupId: req.routeGroupId,
+          segmentId: req.segmentId,
           origin: {
             placeId: req.origin.placeId?.startsWith('ChIJ') ? req.origin.placeId : undefined,
             lat: req.origin.lat,
@@ -717,15 +856,25 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
               ? req.departureProfile.representativeIsoTime
               : undefined,
         }),
+        signal: makeClientTimeoutSignal(this.requestTimeoutMs),
       });
     } catch (err) {
+      const msg = err instanceof Error ? `${err.name}: ${err.message}` : 'Network error during computeRoutes';
       throw classifyProviderError({
-        message: err instanceof Error ? err.message : 'Network error during computeRoutes',
+        message: msg,
+        service: 'ROUTES_API_V2',
       });
     }
 
     const payload = (await resp.json().catch(() => ({}))) as {
-      error?: {code?: string; message?: string};
+      error?: {
+        code?: string;
+        service?: ProviderServiceHint;
+        retryable?: boolean;
+        pauseQueueImmediately?: boolean;
+        message?: string;
+        failoverSwitchedToSlotId?: ApiSlotId | null;
+      };
       routes?: Array<{
         distanceMeters?: number;
         duration?: string;
@@ -758,6 +907,10 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
         httpStatus: resp.status,
         errorCode: payload.error?.code,
         message: payload.error?.message || `HTTP ${resp.status}`,
+        service: payload.error?.service ?? 'ROUTES_API_V2',
+        retryable: payload.error?.retryable,
+        pauseBatchImmediately: payload.error?.pauseQueueImmediately,
+        failoverSwitchedToSlotId: payload.error?.failoverSwitchedToSlotId ?? null,
       });
     }
 
@@ -825,15 +978,25 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
           destination: {lat: req.destination.lat, lng: req.destination.lng},
           travelMode: req.travelMode,
         }),
+        signal: makeClientTimeoutSignal(this.requestTimeoutMs),
       });
     } catch (err) {
+      const msg = err instanceof Error ? `${err.name}: ${err.message}` : 'Network error during computeMatrix';
       throw classifyProviderError({
-        message: err instanceof Error ? err.message : 'Network error during computeMatrix',
+        message: msg,
+        service: 'ROUTE_MATRIX_V2',
       });
     }
 
     const payload = (await resp.json().catch(() => ({}))) as {
-      error?: {code?: string; message?: string};
+      error?: {
+        code?: string;
+        service?: ProviderServiceHint;
+        retryable?: boolean;
+        pauseQueueImmediately?: boolean;
+        message?: string;
+        failoverSwitchedToSlotId?: ApiSlotId | null;
+      };
       elements?: Array<{
         originIndex: number;
         distanceMeters?: number;
@@ -847,6 +1010,10 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
         httpStatus: resp.status,
         errorCode: payload.error?.code,
         message: payload.error?.message || `HTTP ${resp.status}`,
+        service: payload.error?.service ?? 'ROUTE_MATRIX_V2',
+        retryable: payload.error?.retryable,
+        pauseBatchImmediately: payload.error?.pauseQueueImmediately,
+        failoverSwitchedToSlotId: payload.error?.failoverSwitchedToSlotId ?? null,
       });
     }
 
@@ -1429,6 +1596,11 @@ const JABODETABEK_ACCESS_HUBS: OriginAccessStationSpec[] = [
   {id: 'tj_cawang', name: 'Halte TransJakarta Cawang Sentral', address: 'Jatinegara / Kramat Jati, Jakarta Timur', lat: -6.2504, lng: 106.8732, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
   {id: 'tj_pluit', name: 'Halte TransJakarta Pluit', address: 'Penjaringan, Jakarta Utara', lat: -6.1157, lng: 106.7905, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
   {id: 'tj_bsd_serpong', name: 'Halte TransJakarta / Terminal Intermoda BSD', address: 'Serpong, Kota Tangerang Selatan', lat: -6.3016, lng: 106.6435, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA']},
+  {id: 'tj_tanjung_duren', name: 'Halte TransJakarta Tanjung Duren', address: 'Grogol Petamburan, Jakarta Barat', lat: -6.1765, lng: 106.7864, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_slipi_kemanggisan', name: 'Halte TransJakarta Slipi Kemanggisan', address: 'Palmerah, Jakarta Barat', lat: -6.1912, lng: 106.7975, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_harmoni', name: 'Halte TransJakarta Harmoni', address: 'Gambir, Jakarta Pusat', lat: -6.1670, lng: 106.8202, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_tanah_abang', name: 'Halte TransJakarta / Explorer Tanah Abang', address: 'Tanah Abang, Jakarta Pusat', lat: -6.1856, lng: 106.8112, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_pasar_minggu', name: 'Halte TransJakarta / Terminal Pasar Minggu', address: 'Pasar Minggu, Jakarta Selatan', lat: -6.2839, lng: 106.8421, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
 ];
 
 function selectNearestOriginAccessHub(params: {
@@ -1642,16 +1814,16 @@ function selectVerifiedTransferHubForPair(
     };
   }
 
-  // Fallback for non-transit -> non-transit (e.g. Motor -> Jalan Kaki near campus parking)
+  // Fallback for non-transit -> non-transit (e.g. Motor -> Jalan Kaki near campus parking, >=250m from Trisakti)
   if (!fromSeg.isTransit && !toSeg.isTransit) {
     return {
-      hubName: 'Area Parkir / Drop-Off Grogol (Akses Kampus Trisakti)',
+      hubName: 'Area Parkir / Drop-Off Grogol (Simpang Kyai Tapa - Latumeten)',
       place: {
         placeId: 'hub_grogol_trisakti_dropoff',
-        displayName: 'Area Drop-Off Grogol (Kyai Tapa)',
-        formattedAddress: 'Jl. Kyai Tapa, Grogol, Jakarta Barat',
-        lat: -6.1665,
-        lng: 106.7899,
+        displayName: 'Area Drop-Off Grogol (Simpang Kyai Tapa)',
+        formattedAddress: 'Jl. Kyai Tapa / Latumeten, Grogol, Jakarta Barat',
+        lat: -6.1642,
+        lng: 106.7903,
         precision: 'PLACE_SPECIFIC',
         source: 'ADMIN_REGISTRY_PENDING_API',
         retrievedAt: now,
@@ -1677,6 +1849,8 @@ export async function executeMultimodalSequence(params: {
   departureProfile: DepartureTimeProfile;
   existingCompletedSegments?: RouteSegmentResult[];
   resultSource: 'GOOGLE_MAPS_LIVE' | 'API' | 'DRY_RUN_MOCK';
+  routeGroupId?: string;
+  onSegmentCompleted?: (segmentsSoFar: RouteSegmentResult[]) => Promise<void> | void;
 }): Promise<{
   candidate: RouteCandidateInput;
   segments: RouteSegmentResult[];
@@ -1755,6 +1929,7 @@ export async function executeMultimodalSequence(params: {
         rawModeText: segPlan.rawSegmentText,
         canonicalModeId: segPlan.canonicalModeId,
         segmentRole: segPlan.segmentRole,
+        granularRole: segPlan.granularRole,
         serviceCategory: segPlan.serviceCategory,
         serviceId: segPlan.serviceId,
         serviceNameObserved: null,
@@ -1793,6 +1968,7 @@ export async function executeMultimodalSequence(params: {
           rawModeText: remPlan.rawSegmentText,
           canonicalModeId: remPlan.canonicalModeId,
           segmentRole: remPlan.segmentRole,
+          granularRole: remPlan.granularRole,
           serviceCategory: remPlan.serviceCategory,
           serviceId: remPlan.serviceId,
           serviceNameObserved: null,
@@ -1828,6 +2004,7 @@ export async function executeMultimodalSequence(params: {
       builtSegments.push({
         ...cachedSeg,
         segmentRole: cachedSeg.segmentRole ?? segPlan.segmentRole,
+        granularRole: cachedSeg.granularRole ?? segPlan.granularRole,
         serviceCategory: cachedSeg.serviceCategory ?? segPlan.serviceCategory,
       });
       currentOrigin = segDest;
@@ -1911,6 +2088,8 @@ export async function executeMultimodalSequence(params: {
       travelMode: segPlan.providerTravelMode,
       expectedCanonicalModeId: segPlan.canonicalModeId,
       departureProfile,
+      routeGroupId: params.routeGroupId,
+      segmentId: `SEG-${segPlan.segmentIndex}`,
       regionHint: {
         kecamatan: geoResolution.kecamatan,
         kotaKabupaten: geoResolution.kotaKabupaten,
@@ -1999,6 +2178,7 @@ export async function executeMultimodalSequence(params: {
         rawModeText: segPlan.rawSegmentText,
         canonicalModeId: segPlan.canonicalModeId,
         segmentRole: segPlan.segmentRole,
+        granularRole: segPlan.granularRole,
         serviceCategory: segPlan.serviceCategory,
         serviceId: segPlan.serviceId,
         serviceNameObserved: observedLine || segPlan.canonicalLabel,
@@ -2024,6 +2204,10 @@ export async function executeMultimodalSequence(params: {
         status: 'COMPLETED',
         errorMessage: null,
       });
+
+      if (params.onSegmentCompleted && params.resultSource !== 'DRY_RUN_MOCK') {
+        await params.onSegmentCompleted([...builtSegments]);
+      }
     }
 
     currentOrigin = segDest;

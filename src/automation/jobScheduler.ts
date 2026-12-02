@@ -8,6 +8,7 @@ import {
   type ApiSlotId,
   type AuditEventRecord,
   type CanonicalPlace,
+  type CheckpointStopReasonCode,
   type LegacyCacheEntryValidation,
   type LegacyCacheImportReport,
   type NonSecretAppSettings,
@@ -16,10 +17,12 @@ import {
   type PhysicalApiLogRecord,
   type PreflightSummary,
   type ProviderErrorCategory,
+  type RespondentQueueStatus,
   type ResultSourceType,
   type RouteGroup,
   type RouteGroupResult,
   type RouteJobRecord,
+  type RouteJobStatus,
   type RouteSegmentResult,
   type SlotSwitchAuditRecord,
   type WorkspaceCheckpoint,
@@ -29,6 +32,7 @@ import {
   computeCacheExpiryIso,
   executeMultimodalSequence,
   scrubSensitiveText,
+  type ProviderServiceHint,
   type RouteProviderGateway,
 } from '../provider/googleMapsGateway';
 import {metersToKm2Decimals, validateNetworkDistance} from '../routing/distanceValidation';
@@ -178,6 +182,19 @@ export function initializeJobsForGroups(params: {
       continue;
     }
 
+    // Preserve interrupted in-flight stage (e.g. after browser refresh / worker restart / partial segment)
+    const preservedStage =
+      existing &&
+      existing.routeFingerprint === group.routeFingerprint &&
+      (existing.checkpointStage === 'PLACE_RESOLVED' ||
+        existing.checkpointStage === 'SEGMENT_COMPLETED' ||
+        existing.checkpointStage === 'ROUTE_REQUESTED' ||
+        existing.checkpointStage === 'ROUTE_VALIDATED')
+        ? existing.checkpointStage === 'ROUTE_REQUESTED' || existing.checkpointStage === 'ROUTE_VALIDATED'
+          ? 'PLACE_RESOLVED'
+          : existing.checkpointStage
+        : 'PENDING';
+
     nextJobs[group.routeGroupId] = {
       jobId: existing?.jobId || `job_${group.routeGroupId}`,
       idempotencyKey,
@@ -185,12 +202,15 @@ export function initializeJobsForGroups(params: {
       routeGroupId: group.routeGroupId,
       routeFingerprint: group.routeFingerprint,
       status: 'READY',
-      checkpointStage: existing?.checkpointStage === 'PLACE_RESOLVED' ? 'PLACE_RESOLVED' : 'PENDING',
+      checkpointStage: preservedStage,
       priorityTier: computePriorityTier(group),
       attemptCount: existing?.attemptCount || 0,
       lastErrorCategory: null,
       lastErrorMessage: null,
-      completedSegmentIndices: existing?.completedSegmentIndices || [],
+      completedSegmentIndices:
+        existing && existing.routeFingerprint === group.routeFingerprint
+          ? existing.completedSegmentIndices || []
+          : [],
       updatedAt: now,
     };
   }
@@ -407,8 +427,23 @@ export function switchProviderConnection(
   };
 
   if (next.checkpoint) {
-    next.checkpoint.batchState = 'IDLE';
-    next.checkpoint.pauseReason = null;
+    const cursor = computeRespondentCheckpointCursor(next);
+    next.checkpoint.batchState = reenabledJobCount > 0 || next.checkpoint.pendingJobs > 0 ? 'PAUSED' : 'IDLE';
+    next.checkpoint.pauseReason =
+      reenabledJobCount > 0 || next.checkpoint.pendingJobs > 0
+        ? `Slot aktif dipindahkan ke ${toSlotId} (${toSlotAlias}). Siap melanjutkan dari responden ${cursor.nextPendingRespondentId || 'berikutnya'}.`
+        : null;
+    next.checkpoint.stopReasonCode = 'NONE';
+    next.checkpoint.stopReasonMessage = null;
+    next.checkpoint.canAutoContinue = reenabledJobCount > 0 || next.checkpoint.pendingJobs > 0;
+    next.checkpoint.requiredAction =
+      reenabledJobCount > 0 || next.checkpoint.pendingJobs > 0
+        ? 'Klik LANJUTKAN PERHITUNGAN untuk meneruskan antrean pada slot baru.'
+        : null;
+    next.checkpoint.lastCompletedRespondentId = cursor.lastCompletedRespondentId;
+    next.checkpoint.lastCompletedRouteGroupId = cursor.lastCompletedRouteGroupId;
+    next.checkpoint.nextPendingRespondentId = cursor.nextPendingRespondentId;
+    next.checkpoint.nextPendingRouteGroupId = cursor.nextPendingRouteGroupId;
     next.checkpoint.activeSlotId = toSlotId;
     next.checkpoint.activeSlotAlias = toSlotAlias;
     next.checkpoint.providerProjectScopeId = `${toProjectLabel}#v${next.settings.providerConnectionVersion}`;
@@ -760,17 +795,534 @@ export function validateAndImportLegacyCacheJson(params: {
 }
 
 // ============================================================================
-// BATCH JOB RUNNER (4-LAYER CACHE-FIRST, GRANULAR CHECKPOINT, HONEST DRY-RUN)
+// RESPONDENT CHECKPOINT CURSOR & STOP DIAGNOSTICS
+// ============================================================================
+
+const RESUMABLE_JOB_STATUS_SET = new Set<RouteJobStatus>([
+  'PENDING',
+  'READY',
+  'PLACE_RESOLVED',
+  'ROUTE_REQUESTED',
+  'SEGMENT_COMPLETED',
+  'ROUTE_VALIDATED',
+  'RUNNING',
+  'PAUSED',
+  'FAILED_RETRYABLE',
+]);
+
+export function isResumableJobStatus(status: RouteJobStatus | undefined): boolean {
+  return Boolean(status && RESUMABLE_JOB_STATUS_SET.has(status));
+}
+
+export interface StopReasonDiagnostics {
+  stopReasonCode: CheckpointStopReasonCode;
+  stopReasonMessage: string;
+  canAutoContinue: boolean;
+  requiredAction: string;
+}
+
+export function buildStopReasonDiagnostics(
+  code: CheckpointStopReasonCode,
+  rawMessage?: string | null,
+  serviceHint?: ProviderServiceHint | null
+): StopReasonDiagnostics {
+  const cleanMsg = rawMessage ? scrubSensitiveText(rawMessage).trim() : '';
+
+  switch (code) {
+    case 'QUOTA_EXCEEDED':
+    case 'QUOTA':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Kuota Google Maps API pada project slot aktif telah habis / tercapai.',
+        canAutoContinue: false,
+        requiredAction:
+          'Tunggu reset kuota project Google Cloud, naikkan kuota resmi di Google Cloud Console, atau Export Paket Lanjutan untuk pindah ke akun dengan kuota tersendiri (rotasi key otomatis dilarang).',
+      };
+    case 'RATE_LIMITED':
+    case 'RATE_LIMIT':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Batas laju permintaan per detik (QPS) Google Maps API tercapai.',
+        canAutoContinue: true,
+        requiredAction:
+          'Tunggu beberapa detik lalu klik LANJUTKAN PERHITUNGAN (atau turunkan konkurensi di Pengaturan).',
+      };
+    case 'BILLING_DISABLED':
+    case 'BILLING':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Billing Google Cloud pada project slot aktif belum aktif atau bermasalah.',
+        canAutoContinue: false,
+        requiredAction:
+          'Aktifkan / perbaiki akun billing Google Cloud pada project slot ini di Google Cloud Console sebelum melanjutkan.',
+      };
+    case 'KEY_INVALID':
+    case 'AUTHENTICATION':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'API Key pada slot aktif tidak valid, kadaluarsa, atau ditolak oleh Google.',
+        canAutoContinue: false,
+        requiredAction:
+          'Periksa API Key slot aktif di Pengaturan → Kelola 10 Slot API, lakukan Uji Koneksi, atau aktifkan slot project lain yang valid.',
+      };
+    case 'API_NOT_ENABLED':
+    case 'PERMISSION': {
+      const apiLabel =
+        serviceHint === 'PLACES_API_NEW'
+          ? 'Places API (New)'
+          : serviceHint === 'ROUTES_API_V2'
+            ? 'Routes API'
+            : serviceHint === 'ROUTE_MATRIX_V2'
+              ? 'Compute Route Matrix API'
+              : 'Places API (New) / Routes API';
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || `${apiLabel} belum diaktifkan atau ditolak izinnya pada project slot aktif.`,
+        canAutoContinue: false,
+        requiredAction: `Aktifkan ${apiLabel} pada project Google Cloud slot ini dan jalankan Uji Koneksi Slot, atau pindah ke slot cadangan pada project berbeda yang sudah aktif.`,
+      };
+    }
+    case 'PROJECT_CONFIGURATION_ERROR':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Konfigurasi pembatasan API Key / project Google Cloud menolak permintaan server.',
+        canAutoContinue: false,
+        requiredAction:
+          'Perbaiki restriksi API Key di Google Cloud Console atau aktifkan slot project lain di Pengaturan.',
+      };
+    case 'SERVICE_UNVERIFIED':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Layanan Google Maps (Places / Routes) atau layanan transit pada slot aktif belum terverifikasi sehat.',
+        canAutoContinue: false,
+        requiredAction:
+          'Klik Uji Koneksi Slot di tahap ini atau di Pengaturan untuk memastikan Places API & Routes API berstatus CONNECTED sebelum melanjutkan.',
+      };
+    case 'NETWORK_TIMEOUT':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Permintaan ke Google Maps API mengalami timeout setelah percobaan ulang.',
+        canAutoContinue: true,
+        requiredAction:
+          'Klik LANJUTKAN PERHITUNGAN untuk melanjutkan dari responden berikutnya dengan checkpoint yang tersimpan.',
+      };
+    case 'NETWORK_TEMPORARY_ERROR':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Gangguan jaringan sementara saat menghubungi server Google Maps.',
+        canAutoContinue: true,
+        requiredAction:
+          'Periksa koneksi internet server lalu klik LANJUTKAN PERHITUNGAN untuk meneruskan antrean.',
+      };
+    case 'INTERNAL_PROVIDER_ERROR':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Server Google Maps mengalami error internal sementara (HTTP 5xx).',
+        canAutoContinue: true,
+        requiredAction:
+          'Tunggu sebentar lalu klik LANJUTKAN PERHITUNGAN untuk melanjutkan sisa antrean.',
+      };
+    case 'INVALID_REQUEST':
+    case 'ROUTE_NOT_FOUND':
+    case 'NO_ROUTE':
+    case 'MODE_UNSUPPORTED':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Terdapat responden dengan asal/tujuan tidak valid atau rute tidak ditemukan.',
+        canAutoContinue: true,
+        requiredAction:
+          'Item bermasalah ditandai GAGAL_API / MODE_TIDAK_TERSEDIA; klik LANJUTKAN PERHITUNGAN jika masih ada antrean responden lain.',
+      };
+    case 'USER_PAUSED':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Perhitungan dijeda oleh pengguna. Seluruh hasil valid tetap tersimpan.',
+        canAutoContinue: true,
+        requiredAction: 'Klik LANJUTKAN PERHITUNGAN untuk meneruskan dari checkpoint terakhir.',
+      };
+    case 'USER_CANCELLED':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Perhitungan dihentikan oleh pengguna. Progres yang sudah selesai tetap aman.',
+        canAutoContinue: true,
+        requiredAction: 'Klik LANJUTKAN PERHITUNGAN kapan saja untuk meneruskan responden yang tersisa.',
+      };
+    case 'INTERRUPTED_REFRESH':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Sesi terhenti akibat refresh browser atau restart worker/server.',
+        canAutoContinue: true,
+        requiredAction:
+          'Checkpoint dipulihkan otomatis (hasil valid tetap aman). Klik LANJUTKAN PERHITUNGAN untuk meneruskan antrean.',
+      };
+    case 'STORAGE_ERROR':
+      return {
+        stopReasonCode: code,
+        stopReasonMessage:
+          cleanMsg || 'Gagal menyimpan progres ke penyimpanan lokal browser (IndexedDB).',
+        canAutoContinue: true,
+        requiredAction:
+          'Pastikan ruang penyimpanan browser cukup, export Paket Lanjutan sebagai cadangan, lalu klik LANJUTKAN PERHITUNGAN.',
+      };
+    case 'NONE':
+    default:
+      return {
+        stopReasonCode: code || 'NONE',
+        stopReasonMessage: cleanMsg || 'Seluruh antrean perhitungan layak proses telah selesai.',
+        canAutoContinue: false,
+        requiredAction: 'Tidak ada tindakan yang diperlukan.',
+      };
+  }
+}
+
+export interface RespondentCheckpointCursor {
+  lastCompletedRespondentId: string | null;
+  lastCompletedRouteGroupId: string | null;
+  nextPendingRespondentId: string | null;
+  nextPendingRouteGroupId: string | null;
+}
+
+export function computeRespondentCheckpointCursor(
+  snapshot: PersistedWorkspaceSnapshot,
+  preferredLastCompleted?: {respondentId?: string | null; routeGroupId?: string | null}
+): RespondentCheckpointCursor {
+  const groupById = new Map<string, RouteGroup>();
+  for (const g of snapshot.routeGroups) {
+    groupById.set(g.routeGroupId, g);
+  }
+
+  let lastCompletedRespondentId: string | null = preferredLastCompleted?.respondentId || null;
+  let lastCompletedRouteGroupId: string | null = preferredLastCompleted?.routeGroupId || null;
+
+  if (!lastCompletedRespondentId || !lastCompletedRouteGroupId) {
+    for (let i = snapshot.rows.length - 1; i >= 0; i--) {
+      const row = snapshot.rows[i];
+      const res = snapshot.results[row.routeFingerprint];
+      const job = snapshot.jobs[row.routeGroupId];
+      const isRowCompletedValid =
+        (res && isOfficialValidStatus(res.status) && res.source !== 'DRY_RUN_MOCK') ||
+        job?.status === 'COMPLETED' ||
+        job?.status === 'COMPLETED_FROM_CACHE';
+      if (isRowCompletedValid) {
+        lastCompletedRespondentId = row.respondentId;
+        lastCompletedRouteGroupId = row.routeGroupId || null;
+        break;
+      }
+    }
+  }
+
+  let nextPendingRespondentId: string | null = null;
+  let nextPendingRouteGroupId: string | null = null;
+
+  const queuedJobs = Object.values(snapshot.jobs)
+    .filter((j) => isResumableJobStatus(j.status))
+    .sort((a, b) => {
+      if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
+      return a.routeGroupId.localeCompare(b.routeGroupId);
+    });
+
+  for (const job of queuedJobs) {
+    const g = groupById.get(job.routeGroupId);
+    const res = snapshot.results[job.routeFingerprint];
+    if (res && isOfficialValidStatus(res.status) && res.source !== 'DRY_RUN_MOCK') {
+      continue;
+    }
+    nextPendingRouteGroupId = job.routeGroupId;
+    nextPendingRespondentId = g?.respondentIds?.[0] || job.routeGroupId;
+    break;
+  }
+
+  if (!nextPendingRespondentId) {
+    for (const row of snapshot.rows) {
+      const res = snapshot.results[row.routeFingerprint];
+      const job = snapshot.jobs[row.routeGroupId];
+      if (res && isOfficialValidStatus(res.status) && res.source !== 'DRY_RUN_MOCK') {
+        continue;
+      }
+      if (job && isResumableJobStatus(job.status)) {
+        nextPendingRespondentId = row.respondentId;
+        nextPendingRouteGroupId = row.routeGroupId || null;
+        break;
+      }
+    }
+  }
+
+  return {
+    lastCompletedRespondentId,
+    lastCompletedRouteGroupId,
+    nextPendingRespondentId,
+    nextPendingRouteGroupId,
+  };
+}
+
+/**
+ * Resolves the canonical queue status for a single respondent row from actual snapshot state.
+ * Never claims an eligible respondent is finished without a real valid distance result.
+ */
+export function classifyRespondentQueueStatus(params: {
+  row: PersistedWorkspaceSnapshot['rows'][number];
+  group: RouteGroup | null;
+  job: RouteJobRecord | null;
+  result: RouteGroupResult | null;
+}): RespondentQueueStatus {
+  const {row, group, job, result} = params;
+
+  if (
+    result &&
+    result.source !== 'DRY_RUN_MOCK' &&
+    result.status !== 'SIMULASI_BUKAN_HASIL_VALID' &&
+    isOfficialValidStatus(result.status) &&
+    result.totalDistanceMeters !== null &&
+    Number.isFinite(result.totalDistanceMeters) &&
+    result.totalDistanceMeters > 0
+  ) {
+    return 'COMPLETED_VALID';
+  }
+
+  if (
+    row.geoResolution.isBlockedPlaceholder ||
+    row.geoResolution.precisionClass === 'UNRESOLVED'
+  ) {
+    return 'SKIPPED_INVALID_ORIGIN';
+  }
+
+  if (
+    result &&
+    (result.status === 'PERLU_REVIEW' ||
+      result.status === 'DILEWATI' ||
+      result.status === 'SERVICE_UNVERIFIED' ||
+      result.status === 'TRANSFER_BELUM_TERVERIFIKASI' ||
+      result.status === 'OUTLIER_JARAK' ||
+      result.status === 'MODE_TIDAK_TERSEDIA')
+  ) {
+    return result.status === 'DILEWATI' ? 'SKIPPED_INVALID_ORIGIN' : 'REVIEW_REQUIRED';
+  }
+
+  if (!group?.isEligibleForApi) {
+    return 'REVIEW_REQUIRED';
+  }
+
+  if (job?.status === 'FAILED_FINAL' || result?.status === 'GAGAL_API' || result?.status === 'GAGAL') {
+    return 'FAILED_FINAL';
+  }
+
+  if (job?.status === 'FAILED_RETRYABLE') {
+    return 'FAILED_RETRYABLE';
+  }
+
+  if (
+    job?.status === 'RUNNING' ||
+    job?.status === 'PLACE_RESOLVED' ||
+    job?.status === 'ROUTE_REQUESTED' ||
+    job?.status === 'SEGMENT_COMPLETED' ||
+    job?.status === 'ROUTE_VALIDATED'
+  ) {
+    return 'PROCESSING';
+  }
+
+  if (job?.status === 'READY' || job?.status === 'PENDING' || job?.status === 'PAUSED') {
+    return 'QUEUED';
+  }
+
+  return 'CLASSIFIED_READY';
+}
+
+export function computeRespondentQueueCounts(
+  snapshot: PersistedWorkspaceSnapshot
+): Record<RespondentQueueStatus, number> {
+  const counts: Record<RespondentQueueStatus, number> = {
+    CLASSIFIED_READY: 0,
+    QUEUED: 0,
+    PROCESSING: 0,
+    COMPLETED_VALID: 0,
+    REVIEW_REQUIRED: 0,
+    FAILED_RETRYABLE: 0,
+    FAILED_FINAL: 0,
+    SKIPPED_INVALID_ORIGIN: 0,
+  };
+
+  const groupById = new Map<string, RouteGroup>();
+  for (const g of snapshot.routeGroups) {
+    groupById.set(g.routeGroupId, g);
+  }
+
+  for (const row of snapshot.rows) {
+    const group = groupById.get(row.routeGroupId) || null;
+    const job = snapshot.jobs[row.routeGroupId] || null;
+    const result = snapshot.results[row.routeFingerprint] || null;
+    const status = classifyRespondentQueueStatus({row, group, job, result});
+    counts[status] += 1;
+  }
+
+  return counts;
+}
+
+/**
+ * Rebuilds RouteJobs and WorkspaceCheckpoint consistently from master dataset rows,
+ * routeGroups, existing results, and jobs (BAGIAN 6 queue consistency fix).
+ * - Preserves ALL completed valid results & physical API request counters.
+ * - Auto-queues every CLASSIFIED_READY respondent (never drops eligible rows as "Tidak ada antrean").
+ */
+export function rebuildQueueAndCheckpoint(
+  snapshot: PersistedWorkspaceSnapshot,
+  seedCache?: SeedRouteCacheStore | null
+): PersistedWorkspaceSnapshot {
+  if (!snapshot.metadata || snapshot.rows.length === 0) {
+    return {
+      ...snapshot,
+      checkpoint: null,
+    };
+  }
+
+  const wasRunning = snapshot.checkpoint?.batchState === 'RUNNING';
+  const prevCheckpoint = snapshot.checkpoint;
+
+  const reconciledJobs = initializeJobsForGroups({
+    datasetFingerprint: snapshot.metadata.datasetFingerprint,
+    routeGroups: snapshot.routeGroups,
+    existingJobs: snapshot.jobs,
+    results: snapshot.results,
+    seedCache,
+    destination: snapshot.settings.destination,
+  });
+
+  const nextBase: PersistedWorkspaceSnapshot = {
+    ...snapshot,
+    jobs: reconciledJobs,
+  };
+
+  const jobs = Object.values(reconciledJobs);
+  const results = Object.values(snapshot.results);
+  const queueCounts = computeRespondentQueueCounts(nextBase);
+  const cursor = computeRespondentCheckpointCursor(nextBase, {
+    respondentId: prevCheckpoint?.lastCompletedRespondentId || null,
+    routeGroupId: prevCheckpoint?.lastCompletedRouteGroupId || null,
+  });
+
+  const pendingJobs = jobs.filter((j) => isResumableJobStatus(j.status)).length;
+  const completedJobs = jobs.filter((j) => j.status === 'COMPLETED').length;
+  const cacheHitJobs = jobs.filter((j) => j.status === 'COMPLETED_FROM_CACHE').length;
+  const reviewJobs = jobs.filter((j) => j.status === 'NEEDS_REVIEW').length;
+  const skippedJobs = jobs.filter((j) => j.status === 'SKIPPED').length;
+  const failedJobs = jobs.filter(
+    (j) => j.status === 'FAILED_RETRYABLE' || j.status === 'FAILED_FINAL'
+  ).length;
+
+  let batchState: WorkspaceCheckpoint['batchState'];
+  let stopReasonCode: CheckpointStopReasonCode = prevCheckpoint?.stopReasonCode || 'NONE';
+  let stopReasonMessage: string | null = prevCheckpoint?.stopReasonMessage || null;
+  let canAutoContinue = pendingJobs > 0;
+  let requiredAction: string | null = prevCheckpoint?.requiredAction || null;
+
+  if (pendingJobs === 0) {
+    batchState = 'COMPLETED';
+    const doneDiag = buildStopReasonDiagnostics('NONE');
+    stopReasonCode = 'NONE';
+    stopReasonMessage = doneDiag.stopReasonMessage;
+    canAutoContinue = false;
+    requiredAction = doneDiag.requiredAction;
+  } else if (wasRunning) {
+    batchState = 'PAUSED';
+    const diag = buildStopReasonDiagnostics('INTERRUPTED_REFRESH');
+    stopReasonCode = diag.stopReasonCode;
+    stopReasonMessage = diag.stopReasonMessage;
+    canAutoContinue = true;
+    requiredAction = diag.requiredAction;
+  } else if (prevCheckpoint?.batchState === 'CANCELLED') {
+    batchState = 'CANCELLED';
+    const diag = buildStopReasonDiagnostics('USER_CANCELLED');
+    stopReasonCode = diag.stopReasonCode;
+    stopReasonMessage = diag.stopReasonMessage;
+    canAutoContinue = true;
+    requiredAction = diag.requiredAction;
+  } else if (
+    prevCheckpoint?.batchState === 'PAUSED' ||
+    completedJobs + cacheHitJobs + failedJobs > 0
+  ) {
+    batchState = 'PAUSED';
+    if (!stopReasonCode || stopReasonCode === 'NONE') {
+      stopReasonCode = 'USER_PAUSED';
+    }
+    const diag = buildStopReasonDiagnostics(stopReasonCode, stopReasonMessage);
+    stopReasonMessage = stopReasonMessage || diag.stopReasonMessage;
+    canAutoContinue = diag.canAutoContinue || pendingJobs > 0;
+    requiredAction =
+      requiredAction ||
+      `Klik LANJUTKAN PERHITUNGAN untuk memproses ${pendingJobs} grup antrean tersisa mulai dari ${cursor.nextPendingRespondentId || 'antrean berikutnya'}.`;
+  } else {
+    batchState = 'IDLE';
+    stopReasonCode = 'NONE';
+    stopReasonMessage = null;
+    canAutoContinue = true;
+    requiredAction = `Siap memproses ${queueCounts.QUEUED + queueCounts.CLASSIFIED_READY + queueCounts.FAILED_RETRYABLE} responden (${pendingJobs} grup antrean) mulai dari ${cursor.nextPendingRespondentId || 'responden pertama'}. Klik MULAI HITUNG YANG BELUM SELESAI.`;
+  }
+
+  return {
+    ...nextBase,
+    checkpoint: {
+      datasetFingerprint: snapshot.metadata.datasetFingerprint,
+      updatedAt: new Date().toISOString(),
+      batchState,
+      pauseReason: batchState === 'COMPLETED' ? null : stopReasonMessage,
+      completedJobs,
+      cacheHitJobs,
+      seedCacheHitJobs: results.filter((r) => r.cacheLayerHit === 'LAYER_1_SEED_JSON').length,
+      dryRunSimulatedJobs: results.filter((r) => r.status === 'SIMULASI_BUKAN_HASIL_VALID').length,
+      reviewJobs,
+      skippedJobs,
+      failedJobs,
+      pendingJobs,
+      physicalRequestsUsedInScope: prevCheckpoint?.physicalRequestsUsedInScope ?? 0,
+      physicalPlacesRequestsUsed: prevCheckpoint?.physicalPlacesRequestsUsed ?? 0,
+      physicalRoutesRequestsUsed: prevCheckpoint?.physicalRoutesRequestsUsed ?? 0,
+      billableElementsUsedInScope: prevCheckpoint?.billableElementsUsedInScope ?? 0,
+      providerProjectScopeId: `${snapshot.settings.providerProjectScopeLabel}#v${snapshot.settings.providerConnectionVersion}`,
+      activeSlotId: snapshot.settings.activeSlotId || 'SLOT_01',
+      activeSlotAlias: snapshot.settings.providerProjectScopeLabel,
+      lastCompletedRespondentId: cursor.lastCompletedRespondentId,
+      lastCompletedRouteGroupId: cursor.lastCompletedRouteGroupId,
+      nextPendingRespondentId: cursor.nextPendingRespondentId,
+      nextPendingRouteGroupId: cursor.nextPendingRouteGroupId,
+      currentBatchIndex: prevCheckpoint?.currentBatchIndex ?? 0,
+      totalBatches: Math.max(1, Math.ceil(pendingJobs / 25)),
+      stopReasonCode,
+      stopReasonMessage,
+      canAutoContinue,
+      requiredAction,
+      queueCounts,
+    },
+  };
+}
+
+// ============================================================================
+// BATCH JOB RUNNER (4-LAYER CACHE-FIRST, AUTO-CONTINUE CHUNKS, CHECKPOINT)
 // ============================================================================
 
 export interface BatchRunnerCallbacks {
   onSnapshotUpdate?: (snapshot: PersistedWorkspaceSnapshot) => void;
   onStorageWarning?: (warning: string) => void;
+  onSlotFailoverSwitched?: (info: {fromSlotId: ApiSlotId; toSlotId: ApiSlotId; category: ProviderErrorCategory}) => void;
 }
 
 export interface BatchRunnerOptions {
   baseBackoffMs?: number;
   maxRetries?: number;
+  batchSize?: number;
+  maxConsecutiveTransientFailures?: number;
   resultSourceMode?: 'GOOGLE_MAPS_LIVE' | 'API' | 'DRY_RUN_MOCK';
 }
 
@@ -779,13 +1331,23 @@ export class BatchJobRunner {
   private cancelled = false;
   private running = false;
   private pauseReason: string | null = null;
+  private stopReasonCode: CheckpointStopReasonCode = 'NONE';
+  private stopServiceHint: ProviderServiceHint | null = null;
+  private lastCompletedCursor: {respondentId: string | null; routeGroupId: string | null} = {
+    respondentId: null,
+    routeGroupId: null,
+  };
   private readonly baseBackoffMs: number;
   private readonly maxRetries: number;
+  private readonly batchSize: number;
+  private readonly maxConsecutiveTransientFailures: number;
   private readonly resultSourceMode: 'GOOGLE_MAPS_LIVE' | 'API' | 'DRY_RUN_MOCK';
 
   constructor(options: BatchRunnerOptions = {}) {
     this.baseBackoffMs = options.baseBackoffMs ?? 600;
     this.maxRetries = options.maxRetries ?? 2;
+    this.batchSize = Math.max(1, options.batchSize ?? 25);
+    this.maxConsecutiveTransientFailures = Math.max(1, options.maxConsecutiveTransientFailures ?? 3);
     this.resultSourceMode = options.resultSourceMode ?? 'GOOGLE_MAPS_LIVE';
   }
 
@@ -795,34 +1357,60 @@ export class BatchJobRunner {
 
   public requestPause(reason = 'Dijeda oleh pengguna.'): void {
     this.paused = true;
+    this.stopReasonCode = 'USER_PAUSED';
     this.pauseReason = reason;
   }
 
   public requestCancel(): void {
     this.cancelled = true;
     this.paused = false;
+    this.stopReasonCode = 'USER_CANCELLED';
     this.pauseReason = 'Dibatalkan oleh pengguna.';
   }
 
   private buildCheckpoint(
     snapshot: PersistedWorkspaceSnapshot,
     batchState: WorkspaceCheckpoint['batchState'],
-    placesAdded: number,
-    routesAdded: number,
-    billableAdded: number
+    totals: {
+      basePhysical: number;
+      basePlaces: number;
+      baseRoutes: number;
+      baseBillable: number;
+      sessionPlaces: number;
+      sessionRoutes: number;
+      sessionBillable: number;
+      currentBatchIndex: number;
+      totalBatches: number;
+    }
   ): WorkspaceCheckpoint {
     const jobs = Object.values(snapshot.jobs);
     const results = Object.values(snapshot.results);
-    const prevPhys = snapshot.checkpoint?.physicalRequestsUsedInScope || 0;
-    const prevPlaces = snapshot.checkpoint?.physicalPlacesRequestsUsed || 0;
-    const prevRoutes = snapshot.checkpoint?.physicalRoutesRequestsUsed || 0;
-    const prevBill = snapshot.checkpoint?.billableElementsUsedInScope || 0;
+    const cursor = computeRespondentCheckpointCursor(snapshot, this.lastCompletedCursor);
+
+    const pendingCount = jobs.filter((j) => isResumableJobStatus(j.status) && j.status !== 'FAILED_RETRYABLE').length;
+    const retryableCount = jobs.filter((j) => j.status === 'FAILED_RETRYABLE').length;
+    const effectivePending = pendingCount + retryableCount;
+
+    let diagnostics: StopReasonDiagnostics | null = null;
+    if (batchState === 'PAUSED' || batchState === 'CANCELLED') {
+      const effectiveCode: CheckpointStopReasonCode =
+        this.stopReasonCode !== 'NONE'
+          ? this.stopReasonCode
+          : this.cancelled
+            ? 'USER_CANCELLED'
+            : 'USER_PAUSED';
+      diagnostics = buildStopReasonDiagnostics(effectiveCode, this.pauseReason, this.stopServiceHint);
+    } else if (batchState === 'COMPLETED') {
+      diagnostics = buildStopReasonDiagnostics('NONE');
+    }
+
+    const queueCounts = computeRespondentQueueCounts(snapshot);
 
     return {
       datasetFingerprint: snapshot.metadata?.datasetFingerprint || 'none',
       updatedAt: new Date().toISOString(),
       batchState,
-      pauseReason: this.pauseReason,
+      pauseReason: batchState === 'COMPLETED' ? null : (diagnostics?.stopReasonMessage || this.pauseReason),
       completedJobs: jobs.filter((j) => j.status === 'COMPLETED').length,
       cacheHitJobs: jobs.filter((j) => j.status === 'COMPLETED_FROM_CACHE').length,
       seedCacheHitJobs: results.filter((r) => r.cacheLayerHit === 'LAYER_1_SEED_JSON').length,
@@ -832,24 +1420,25 @@ export class BatchJobRunner {
       failedJobs: jobs.filter(
         (j) => j.status === 'FAILED_RETRYABLE' || j.status === 'FAILED_FINAL'
       ).length,
-      pendingJobs: jobs.filter(
-        (j) =>
-          j.status === 'PENDING' ||
-          j.status === 'READY' ||
-          j.status === 'PLACE_RESOLVED' ||
-          j.status === 'ROUTE_REQUESTED' ||
-          j.status === 'SEGMENT_COMPLETED' ||
-          j.status === 'ROUTE_VALIDATED' ||
-          j.status === 'RUNNING' ||
-          j.status === 'PAUSED'
-      ).length,
-      physicalRequestsUsedInScope: prevPhys + placesAdded + routesAdded,
-      physicalPlacesRequestsUsed: prevPlaces + placesAdded,
-      physicalRoutesRequestsUsed: prevRoutes + routesAdded,
-      billableElementsUsedInScope: prevBill + billableAdded,
+      pendingJobs: effectivePending,
+      physicalRequestsUsedInScope: totals.basePhysical + totals.sessionPlaces + totals.sessionRoutes,
+      physicalPlacesRequestsUsed: totals.basePlaces + totals.sessionPlaces,
+      physicalRoutesRequestsUsed: totals.baseRoutes + totals.sessionRoutes,
+      billableElementsUsedInScope: totals.baseBillable + totals.sessionBillable,
       providerProjectScopeId: `${snapshot.settings.providerProjectScopeLabel}#v${snapshot.settings.providerConnectionVersion}`,
       activeSlotId: snapshot.settings.activeSlotId || 'SLOT_01',
       activeSlotAlias: snapshot.settings.providerProjectScopeLabel,
+      lastCompletedRespondentId: cursor.lastCompletedRespondentId,
+      lastCompletedRouteGroupId: cursor.lastCompletedRouteGroupId,
+      nextPendingRespondentId: cursor.nextPendingRespondentId,
+      nextPendingRouteGroupId: cursor.nextPendingRouteGroupId,
+      currentBatchIndex: totals.currentBatchIndex,
+      totalBatches: totals.totalBatches,
+      stopReasonCode: diagnostics ? diagnostics.stopReasonCode : this.stopReasonCode,
+      stopReasonMessage: diagnostics ? diagnostics.stopReasonMessage : this.pauseReason,
+      canAutoContinue: diagnostics ? diagnostics.canAutoContinue : effectivePending > 0,
+      requiredAction: diagnostics ? diagnostics.requiredAction : null,
+      queueCounts,
     };
   }
 
@@ -865,6 +1454,12 @@ export class BatchJobRunner {
     this.paused = false;
     this.cancelled = false;
     this.pauseReason = null;
+    this.stopReasonCode = 'NONE';
+    this.stopServiceHint = null;
+    this.lastCompletedCursor = {
+      respondentId: params.snapshot.checkpoint?.lastCompletedRespondentId || null,
+      routeGroupId: params.snapshot.checkpoint?.lastCompletedRouteGroupId || null,
+    };
 
     const snapshot = params.snapshot;
     const {gateway, repository, seedCache, callbacks} = params;
@@ -885,34 +1480,80 @@ export class BatchJobRunner {
       groupById.set(g.routeGroupId, g);
     }
 
-    const queue = Object.values(snapshot.jobs)
-      .filter(
-        (j) =>
-          j.status === 'READY' ||
-          j.status === 'FAILED_RETRYABLE' ||
-          j.status === 'PAUSED' ||
-          j.status === 'PLACE_RESOLVED' ||
-          j.status === 'SEGMENT_COMPLETED'
-      )
-      .sort((a, b) => {
-        if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
-        return a.routeGroupId.localeCompare(b.routeGroupId);
-      });
+    const basePhysical = snapshot.checkpoint?.physicalRequestsUsedInScope || 0;
+    const basePlaces = snapshot.checkpoint?.physicalPlacesRequestsUsed || 0;
+    const baseRoutes = snapshot.checkpoint?.physicalRoutesRequestsUsed || 0;
+    const baseBillable = snapshot.checkpoint?.billableElementsUsedInScope || 0;
 
-    snapshot.checkpoint = this.buildCheckpoint(snapshot, 'RUNNING', 0, 0, 0);
-    await repository.saveWorkspaceSnapshot(snapshot);
+    const counters = {
+      basePhysical,
+      basePlaces,
+      baseRoutes,
+      baseBillable,
+      sessionPlaces: 0,
+      sessionRoutes: 0,
+      sessionBillable: 0,
+      currentBatchIndex: 0,
+      totalBatches: 1,
+    };
+
+    const attemptedInRun = new Set<string>();
+    const getEligibleQueue = (): RouteJobRecord[] =>
+      Object.values(snapshot.jobs)
+        .filter(
+          (j) =>
+            !attemptedInRun.has(j.routeGroupId) &&
+            isResumableJobStatus(j.status)
+        )
+        .sort((a, b) => {
+          if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
+          return a.routeGroupId.localeCompare(b.routeGroupId);
+        });
+
+    const initialQueueLen = getEligibleQueue().length;
+    counters.totalBatches = Math.max(1, Math.ceil(initialQueueLen / this.batchSize));
+
+    const safePersistJob = async (
+      saveParams: Parameters<WorkspaceRepository['saveJobAndResult']>[0]
+    ): Promise<boolean> => {
+      try {
+        const saveRes = await repository.saveJobAndResult(saveParams);
+        if (!saveRes.ok && saveRes.warning) {
+          callbacks?.onStorageWarning?.(saveRes.warning);
+        }
+        return true;
+      } catch (storageErr) {
+        const errMsg = storageErr instanceof Error ? storageErr.message : String(storageErr);
+        this.paused = true;
+        this.stopReasonCode = 'STORAGE_ERROR';
+        this.pauseReason = `STORAGE_ERROR: Gagal menyimpan checkpoint ke IndexedDB (${errMsg}).`;
+        callbacks?.onStorageWarning?.(this.pauseReason);
+        return false;
+      }
+    };
+
+    snapshot.checkpoint = this.buildCheckpoint(snapshot, 'RUNNING', counters);
+    try {
+      await repository.saveWorkspaceSnapshot(snapshot);
+    } catch (storageErr) {
+      const errMsg = storageErr instanceof Error ? storageErr.message : String(storageErr);
+      callbacks?.onStorageWarning?.(`Peringatan storage awal: ${errMsg}`);
+    }
     callbacks?.onSnapshotUpdate?.({...snapshot});
 
     const concurrency = Math.max(1, Math.min(4, snapshot.settings.maxConcurrency || 2));
-    let cursor = 0;
+    let consecutiveTransientFailures = 0;
 
     const processOneJob = async (job: RouteJobRecord): Promise<void> => {
       if (this.paused || this.cancelled) return;
       const group = groupById.get(job.routeGroupId);
       if (!group) return;
 
+      attemptedInRun.add(job.routeGroupId);
       const activeSlotId = snapshot.settings.activeSlotId || 'SLOT_01';
       const activeSlotAlias = snapshot.settings.providerProjectScopeLabel || activeSlotId;
+      const lastRespondentInGroup =
+        group.respondentIds[group.respondentIds.length - 1] || group.routeGroupId;
 
       // ======================================================================
       // LAYER 1: DATABASE SEED CACHE (route-cache-seed.json) — 0 API CALLS!
@@ -931,6 +1572,13 @@ export class BatchJobRunner {
           job.lastErrorCategory = null;
           job.lastErrorMessage = isValidHit ? null : seedHit.routeResult.humanReason;
           job.updatedAt = nowIso;
+          if (isValidHit) {
+            consecutiveTransientFailures = 0;
+            this.lastCompletedCursor = {
+              respondentId: lastRespondentInGroup,
+              routeGroupId: group.routeGroupId,
+            };
+          }
 
           const logRow: PhysicalApiLogRecord = {
             id: `plog_${Date.now()}_${group.routeGroupId}_seed`,
@@ -953,9 +1601,9 @@ export class BatchJobRunner {
             note: scrubSensitiveText(seedHit.reason),
           };
 
-          const cp = this.buildCheckpoint(snapshot, 'RUNNING', 0, 0, 0);
+          const cp = this.buildCheckpoint(snapshot, 'RUNNING', counters);
           const placeFp = buildPlaceQueryFingerprint(group.geoResolution.normalizedQuery);
-          const saveRes = await repository.saveJobAndResult({
+          await safePersistJob({
             snapshot,
             job,
             result: seedHit.routeResult,
@@ -978,7 +1626,6 @@ export class BatchJobRunner {
               ),
             },
           });
-          if (!saveRes.ok && saveRes.warning) callbacks?.onStorageWarning?.(saveRes.warning);
           callbacks?.onSnapshotUpdate?.({...snapshot});
           return;
         }
@@ -993,6 +1640,11 @@ export class BatchJobRunner {
         job.status = 'COMPLETED_FROM_CACHE';
         job.checkpointStage = 'COMPLETED';
         job.updatedAt = nowIso;
+        consecutiveTransientFailures = 0;
+        this.lastCompletedCursor = {
+          respondentId: lastRespondentInGroup,
+          routeGroupId: group.routeGroupId,
+        };
         const logRow: PhysicalApiLogRecord = {
           id: `plog_${Date.now()}_${group.routeGroupId}_idb`,
           correlationId: `idb_${group.routeGroupId}`,
@@ -1013,14 +1665,13 @@ export class BatchJobRunner {
           physicalRequestCount: 0,
           note: `Cache Hit Layer 2 IndexedDB untuk ${group.routeGroupId} (0 API call).`,
         };
-        const cp = this.buildCheckpoint(snapshot, 'RUNNING', 0, 0, 0);
-        const saveRes = await repository.saveJobAndResult({
+        const cp = this.buildCheckpoint(snapshot, 'RUNNING', counters);
+        await safePersistJob({
           snapshot,
           job,
           checkpoint: cp,
           physicalApiLogs: [logRow],
         });
-        if (!saveRes.ok && saveRes.warning) callbacks?.onStorageWarning?.(saveRes.warning);
         callbacks?.onSnapshotUpdate?.({...snapshot});
         return;
       }
@@ -1039,11 +1690,11 @@ export class BatchJobRunner {
 
         attempt++;
         job.attemptCount += 1;
+        let physicalPlacesInAttempt = 0;
+        let physicalRoutesInAttempt = 0;
+        let billableInAttempt = 0;
 
         try {
-          let physicalPlacesUsed = 0;
-          let physicalRoutesUsed = 0;
-          let billableUsed = 0;
           const jobLogs: PhysicalApiLogRecord[] = [];
           const startedAt = Date.now();
 
@@ -1094,16 +1745,19 @@ export class BatchJobRunner {
             const resolved = await gateway.resolvePlace({
               query: group.geoResolution.normalizedQuery,
               expectedPrecision: group.geoResolution.precisionClass,
+              routeGroupId: group.routeGroupId,
             });
             originPlace = resolved.place;
             const sentPlace = !isDryRun && resolved.physicalRequests > 0;
             if (sentPlace) {
-              physicalPlacesUsed += resolved.physicalRequests;
-              billableUsed += resolved.physicalRequests;
+              physicalPlacesInAttempt += resolved.physicalRequests;
+              billableInAttempt += resolved.physicalRequests;
+              counters.sessionPlaces += resolved.physicalRequests;
+              counters.sessionBillable += resolved.physicalRequests;
             }
-            // Only persist real Google Places resolutions into placeResolutions cache (never pollute with DRY_RUN_MOCK!)
             if (!isDryRun && originPlace.source !== 'DRY_RUN_MOCK') {
               newlyResolvedPlace = {fingerprint: placeFp, place: originPlace};
+              snapshot.placeResolutions[placeFp] = originPlace;
             }
             jobLogs.push({
               id: `plog_${Date.now()}_${group.routeGroupId}_place`,
@@ -1130,6 +1784,15 @@ export class BatchJobRunner {
           }
 
           job.checkpointStage = 'PLACE_RESOLVED';
+          if (newlyResolvedPlace && !isDryRun) {
+            // Persist resolved origin place immediately so interrupted route calls never re-spend Places quota
+            await safePersistJob({
+              snapshot,
+              job,
+              place: newlyResolvedPlace,
+              checkpoint: this.buildCheckpoint(snapshot, 'RUNNING', counters),
+            });
+          }
 
           // ==================================================================
           // LAYER 4: COMPUTE ROUTES (Single-Mode vs Sequential Multimodal)
@@ -1151,12 +1814,56 @@ export class BatchJobRunner {
               departureProfile: snapshot.settings.departureProfile,
               existingCompletedSegments: prevPartial,
               resultSource: isDryRun ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE',
+              routeGroupId: group.routeGroupId,
+              onSegmentCompleted: async (segmentsSoFar) => {
+                if (isDryRun) return;
+                const completedIdx = segmentsSoFar
+                  .filter((s) => s.status === 'COMPLETED' && s.source !== 'DRY_RUN_MOCK')
+                  .map((s) => s.segmentIndex);
+                job.completedSegmentIndices = completedIdx;
+                job.checkpointStage = 'SEGMENT_COMPLETED';
+                const partialIso = new Date().toISOString();
+                const partialResult: RouteGroupResult = {
+                  routeGroupId: group.routeGroupId,
+                  routeFingerprint: group.routeFingerprint,
+                  status: 'INCOMPLETE',
+                  source: resultSource,
+                  cacheLayerHit: 'LAYER_4_GOOGLE_MAPS_LIVE',
+                  resolvedOrigin: originPlace!,
+                  destination: snapshot.settings.destination,
+                  totalDistanceMeters: null,
+                  totalDistanceKm: null,
+                  transitDistanceMeters: null,
+                  walkingDistanceMeters: null,
+                  durationSecondsInfoOnly: null,
+                  segments: segmentsSoFar,
+                  selectionAudit: null,
+                  calculatedAt: partialIso,
+                  expiresAt: null,
+                  policyVersion: snapshot.settings.policy.policyVersion,
+                  algorithmVersion: ALGORITHM_VERSION,
+                  providerSchemaVersion: PROVIDER_SCHEMA_VERSION,
+                  cacheSchemaVersion: CACHE_SCHEMA_VERSION,
+                  transitRegistryVersion: TRANSIT_REGISTRY_VERSION,
+                  departureProfileKey: group.departureProfileKey,
+                  humanReason: `${completedIdx.length}/${group.modePlan.segments.length} segmen multimoda selesai; checkpoint segmen tersimpan.`,
+                  notes: ['Checkpoint segmen multimoda parsial (belum final).'],
+                };
+                await safePersistJob({
+                  snapshot,
+                  job,
+                  result: partialResult,
+                  checkpoint: this.buildCheckpoint(snapshot, 'RUNNING', counters),
+                });
+              },
             });
             candidates = [mm.candidate];
             segments = mm.segments;
             if (!isDryRun) {
-              physicalRoutesUsed += mm.physicalRequests;
-              billableUsed += mm.billableElements;
+              physicalRoutesInAttempt += mm.physicalRequests;
+              billableInAttempt += mm.billableElements;
+              counters.sessionRoutes += mm.physicalRequests;
+              counters.sessionBillable += mm.billableElements;
             }
             job.completedSegmentIndices = segments
               .filter((s) => s.status === 'COMPLETED' && s.source !== 'DRY_RUN_MOCK')
@@ -1178,6 +1885,8 @@ export class BatchJobRunner {
               travelMode: segPlan.providerTravelMode,
               expectedCanonicalModeId: segPlan.canonicalModeId,
               departureProfile: snapshot.settings.departureProfile,
+              routeGroupId: group.routeGroupId,
+              segmentId: 'SEG-1',
               regionHint: {
                 kecamatan: group.geoResolution.kecamatan,
                 kotaKabupaten: group.geoResolution.kotaKabupaten,
@@ -1185,8 +1894,10 @@ export class BatchJobRunner {
             });
             candidates = routeRes.candidates;
             if (!isDryRun) {
-              physicalRoutesUsed += routeRes.physicalRequests;
-              billableUsed += routeRes.billableElements;
+              physicalRoutesInAttempt += routeRes.physicalRequests;
+              billableInAttempt += routeRes.billableElements;
+              counters.sessionRoutes += routeRes.physicalRequests;
+              counters.sessionBillable += routeRes.billableElements;
             }
           }
 
@@ -1214,6 +1925,7 @@ export class BatchJobRunner {
                 rawModeText: segPlan.rawSegmentText,
                 canonicalModeId: segPlan.canonicalModeId,
                 segmentRole: segPlan.segmentRole,
+                granularRole: segPlan.granularRole,
                 serviceCategory: segPlan.serviceCategory,
                 serviceId: segPlan.serviceId,
                 serviceNameObserved: firstTransitStep?.lineName || segPlan.canonicalLabel,
@@ -1276,9 +1988,6 @@ export class BatchJobRunner {
           let simulatedPreviewMeters: number | null = null;
 
           if (isDryRun) {
-            // MASTER COMMAND §8 & §15:
-            // DRY_RUN_MOCK MUST NEVER be labeled BERHASIL, MUST NEVER enter valid cache,
-            // and MUST NEVER populate official distance columns!
             if (policySucceeded) {
               finalStatus = 'SIMULASI_BUKAN_HASIL_VALID';
               simulatedPreviewMeters = candidateMeters;
@@ -1309,6 +2018,15 @@ export class BatchJobRunner {
           }
 
           const isOfficialCompleted = !isDryRun && isOfficialValidStatus(finalStatus) && officialDistanceMeters !== null;
+          if (isOfficialCompleted) {
+            consecutiveTransientFailures = 0;
+            this.lastCompletedCursor = {
+              respondentId: lastRespondentInGroup,
+              routeGroupId: group.routeGroupId,
+            };
+          } else if (!isDryRun) {
+            consecutiveTransientFailures = 0;
+          }
 
           jobLogs.push({
             id: `plog_${Date.now()}_${group.routeGroupId}_route`,
@@ -1324,10 +2042,10 @@ export class BatchJobRunner {
             cacheOutcome: isDryRun ? 'DRY_RUN_INTERNAL' : 'MISS',
             retryCount: attempt - 1,
             durationMs: Date.now() - startedAt,
-            httpStatus: !isDryRun && physicalRoutesUsed > 0 ? 200 : null,
+            httpStatus: !isDryRun && physicalRoutesInAttempt > 0 ? 200 : null,
             providerErrorCode: null,
-            actuallySentToGoogle: !isDryRun && physicalRoutesUsed > 0,
-            physicalRequestCount: isDryRun ? 0 : physicalRoutesUsed,
+            actuallySentToGoogle: !isDryRun && physicalRoutesInAttempt > 0,
+            physicalRequestCount: isDryRun ? 0 : physicalRoutesInAttempt,
             note: scrubSensitiveText(
               isDryRun
                 ? `Dry-Run lokal (${finalStatus}, 0 API call).`
@@ -1353,7 +2071,6 @@ export class BatchJobRunner {
             segments,
             selectionAudit: selection.audit,
             calculatedAt: nowIso,
-            // CRITICAL: NEVER set expiresAt for DRY_RUN_MOCK, OUTLIER_JARAK, or non-valid rows so they can NEVER be cached!
             expiresAt: isOfficialCompleted
               ? computeCacheExpiryIso(nowIso, DEFAULT_CACHE_TTL_DAYS)
               : null,
@@ -1373,13 +2090,7 @@ export class BatchJobRunner {
           job.lastErrorMessage = isOfficialCompleted ? null : finalReason;
           job.updatedAt = nowIso;
 
-          const cp = this.buildCheckpoint(
-            snapshot,
-            'RUNNING',
-            isDryRun ? 0 : physicalPlacesUsed,
-            isDryRun ? 0 : physicalRoutesUsed,
-            isDryRun ? 0 : billableUsed
-          );
+          const cp = this.buildCheckpoint(snapshot, 'RUNNING', counters);
 
           const auditEvent: AuditEventRecord = {
             id: `evt_${Date.now()}_${group.routeGroupId}`,
@@ -1399,7 +2110,7 @@ export class BatchJobRunner {
             ),
           };
 
-          const saveRes = await repository.saveJobAndResult({
+          await safePersistJob({
             snapshot,
             job,
             result,
@@ -1408,9 +2119,6 @@ export class BatchJobRunner {
             auditEvent,
             physicalApiLogs: jobLogs,
           });
-          if (!saveRes.ok && saveRes.warning) {
-            callbacks?.onStorageWarning?.(saveRes.warning);
-          }
           callbacks?.onSnapshotUpdate?.({...snapshot});
           return;
         } catch (err) {
@@ -1426,6 +2134,48 @@ export class BatchJobRunner {
           job.lastErrorCategory = gwErr.category;
           job.lastErrorMessage = scrubSensitiveText(gwErr.message);
           job.updatedAt = nowIso;
+          if (!isDryRun) {
+            counters.sessionRoutes += 1;
+            counters.sessionBillable += 1;
+          }
+
+          // If backend proxy performed a SAFE failover for KEY_INVALID / API_NOT_ENABLED / PROJECT_CONFIGURATION_ERROR
+          // (NEVER for QUOTA_EXCEEDED, BILLING_DISABLED, or RATE_LIMITED), sync local slot and retry cleanly!
+          const failoverEligibleCategory =
+            gwErr.category === 'KEY_INVALID' ||
+            gwErr.category === 'AUTHENTICATION' ||
+            gwErr.category === 'API_NOT_ENABLED' ||
+            gwErr.category === 'PERMISSION' ||
+            gwErr.category === 'PROJECT_CONFIGURATION_ERROR';
+          if (gwErr.failoverSwitchedToSlotId && failoverEligibleCategory) {
+            const fromSlot = snapshot.settings.activeSlotId || 'SLOT_01';
+            const toSlot = gwErr.failoverSwitchedToSlotId;
+            const switched = switchProviderConnection(snapshot, {
+              slotId: toSlot,
+              slotAlias: toSlot,
+              projectLabel: `Failover:${toSlot}`,
+              reason: `Failover aman dari ${fromSlot} ke ${toSlot} karena ${gwErr.category}.`,
+            });
+            snapshot.settings = switched.snapshot.settings;
+            snapshot.slotSwitchLogs = switched.snapshot.slotSwitchLogs;
+            snapshot.auditEvents = switched.snapshot.auditEvents;
+            job.status = 'READY';
+            job.lastErrorCategory = null;
+            job.lastErrorMessage = null;
+            attemptedInRun.delete(job.routeGroupId);
+            callbacks?.onSlotFailoverSwitched?.({
+              fromSlotId: fromSlot,
+              toSlotId: toSlot,
+              category: gwErr.category,
+            });
+            await safePersistJob({
+              snapshot,
+              job,
+              checkpoint: this.buildCheckpoint(snapshot, 'RUNNING', counters),
+            });
+            callbacks?.onSnapshotUpdate?.({...snapshot});
+            return;
+          }
 
           const errLog: PhysicalApiLogRecord = {
             id: `plog_${Date.now()}_${group.routeGroupId}_err_${attempt}`,
@@ -1436,7 +2186,7 @@ export class BatchJobRunner {
             slotId: activeSlotId,
             slotAlias: activeSlotAlias,
             projectLabel: snapshot.settings.providerProjectScopeLabel,
-            service: 'ROUTES_API_V2',
+            service: gwErr.serviceHint || 'ROUTES_API_V2',
             operation: 'COMPUTE_ROUTE_ERROR',
             cacheOutcome: isDryRun ? 'DRY_RUN_INTERNAL' : 'MISS',
             retryCount: attempt - 1,
@@ -1448,15 +2198,17 @@ export class BatchJobRunner {
             note: scrubSensitiveText(`${gwErr.category}: ${gwErr.message}`),
           };
 
-          // Immediate pause on KEY_INVALID / API_NOT_ENABLED / BILLING_DISABLED / QUOTA_EXCEEDED / PROJECT_CONFIGURATION_ERROR
+          // Immediate pause on KEY_INVALID / API_NOT_ENABLED / BILLING_DISABLED / QUOTA_EXCEEDED / SERVICE_UNVERIFIED / PROJECT_CONFIGURATION_ERROR
           // STRICT: NEVER auto-rotate API keys to evade quota/billing limits!
           if (gwErr.pauseBatchImmediately) {
             job.status = 'FAILED_RETRYABLE';
             job.checkpointStage = 'FAILED_RETRYABLE';
             this.paused = true;
+            this.stopReasonCode = gwErr.category;
+            this.stopServiceHint = gwErr.serviceHint || null;
             this.pauseReason = `${gwErr.category}: ${gwErr.userActionHint}`;
 
-            const cp = this.buildCheckpoint(snapshot, 'PAUSED', 0, 0, 0);
+            const cp = this.buildCheckpoint(snapshot, 'PAUSED', counters);
             const auditEvent: AuditEventRecord = {
               id: `evt_${Date.now()}_pause`,
               timestamp: nowIso,
@@ -1470,7 +2222,7 @@ export class BatchJobRunner {
               source: resultSource,
               message: scrubSensitiveText(`${gwErr.category}: ${gwErr.message}`),
             };
-            await repository.saveJobAndResult({
+            await safePersistJob({
               snapshot,
               job,
               checkpoint: cp,
@@ -1495,9 +2247,11 @@ export class BatchJobRunner {
             job.status = 'FAILED_RETRYABLE';
             job.checkpointStage = 'FAILED_RETRYABLE';
             this.paused = true;
+            this.stopReasonCode = gwErr.category;
+            this.stopServiceHint = gwErr.serviceHint || null;
             this.pauseReason = `${gwErr.category}: ${gwErr.userActionHint}`;
-            const cp = this.buildCheckpoint(snapshot, 'PAUSED', 0, 0, 0);
-            await repository.saveJobAndResult({
+            const cp = this.buildCheckpoint(snapshot, 'PAUSED', counters);
+            await safePersistJob({
               snapshot,
               job,
               checkpoint: cp,
@@ -1514,6 +2268,51 @@ export class BatchJobRunner {
                 retryCount: attempt - 1,
                 source: resultSource,
                 message: scrubSensitiveText(`${gwErr.category}: Batas laju tercapai setelah backoff; dijeda tanpa rotasi key otomatis.`),
+              },
+            });
+            callbacks?.onSnapshotUpdate?.({...snapshot});
+            return;
+          }
+
+          // Transient failure after retries: preserve partial segments if any, mark FAILED_RETRYABLE, and pause after N consecutive transient outages
+          if (gwErr.retryable) {
+            consecutiveTransientFailures++;
+            job.status = 'FAILED_RETRYABLE';
+            job.checkpointStage = 'FAILED_RETRYABLE';
+            this.stopReasonCode = gwErr.category;
+            this.stopServiceHint = gwErr.serviceHint || null;
+
+            const shouldPauseForOutage =
+              consecutiveTransientFailures >= this.maxConsecutiveTransientFailures;
+            if (shouldPauseForOutage) {
+              this.paused = true;
+              this.pauseReason = `${gwErr.category}: ${consecutiveTransientFailures} kali kegagalan jaringan/server berturut-turut (${gwErr.message}).`;
+            }
+
+            const cp = this.buildCheckpoint(
+              snapshot,
+              shouldPauseForOutage ? 'PAUSED' : 'RUNNING',
+              counters
+            );
+            await safePersistJob({
+              snapshot,
+              job,
+              checkpoint: cp,
+              physicalApiLogs: [errLog],
+              auditEvent: {
+                id: `evt_${Date.now()}_transient_err`,
+                timestamp: nowIso,
+                datasetFingerprint: snapshot.metadata?.datasetFingerprint || 'none',
+                jobId: job.jobId,
+                routeGroupId: group.routeGroupId,
+                action: shouldPauseForOutage ? 'TRANSIENT_OUTAGE_PAUSE' : 'JOB_FAILED_RETRYABLE',
+                result: shouldPauseForOutage ? 'PAUSED' : 'FAILED_RETRYABLE',
+                errorCategory: gwErr.category,
+                retryCount: attempt - 1,
+                source: resultSource,
+                message: scrubSensitiveText(
+                  `${group.routeGroupId} gagal sementara (${gwErr.category}): ${gwErr.message}`
+                ),
               },
             });
             callbacks?.onSnapshotUpdate?.({...snapshot});
@@ -1553,9 +2352,9 @@ export class BatchJobRunner {
             notes: [gwErr.userActionHint],
           };
 
-          job.status = gwErr.retryable ? 'FAILED_RETRYABLE' : 'FAILED_FINAL';
-          job.checkpointStage = gwErr.retryable ? 'FAILED_RETRYABLE' : 'FAILED_FINAL';
-          const cp = this.buildCheckpoint(snapshot, 'RUNNING', 0, 0, 0);
+          job.status = 'FAILED_FINAL';
+          job.checkpointStage = 'FAILED_FINAL';
+          const cp = this.buildCheckpoint(snapshot, 'RUNNING', counters);
           const auditEvent: AuditEventRecord = {
             id: `evt_${Date.now()}_fail`,
             timestamp: nowIso,
@@ -1569,7 +2368,7 @@ export class BatchJobRunner {
             source: resultSource,
             message: scrubSensitiveText(`${group.routeGroupId} gagal (${gwErr.category}): ${gwErr.message}`),
           };
-          await repository.saveJobAndResult({
+          await safePersistJob({
             snapshot,
             job,
             result: failResult,
@@ -1583,29 +2382,75 @@ export class BatchJobRunner {
       }
     };
 
-    const worker = async (): Promise<void> => {
-      while (cursor < queue.length && !this.paused && !this.cancelled) {
-        const idx = cursor++;
-        const nextJob = queue[idx];
-        if (nextJob) {
-          await processOneJob(nextJob);
+    try {
+      // Chunked auto-continue loop: finishes one batch chunk, saves boundary checkpoint,
+      // and AUTOMATICALLY continues to the next batch until queue completes or a real stop condition triggers!
+      while (!this.paused && !this.cancelled) {
+        const batchQueue = getEligibleQueue().slice(0, this.batchSize);
+        if (batchQueue.length === 0) break;
+
+        counters.currentBatchIndex += 1;
+        let batchCursor = 0;
+
+        const worker = async (): Promise<void> => {
+          while (batchCursor < batchQueue.length && !this.paused && !this.cancelled) {
+            const idx = batchCursor++;
+            const nextJob = batchQueue[idx];
+            if (nextJob) {
+              await processOneJob(nextJob);
+            }
+          }
+        };
+
+        const workers = Array.from(
+          {length: Math.min(concurrency, Math.max(1, batchQueue.length))},
+          () => worker()
+        );
+        await Promise.all(workers);
+
+        if (!this.paused && !this.cancelled) {
+          snapshot.checkpoint = this.buildCheckpoint(snapshot, 'RUNNING', counters);
+          try {
+            await repository.saveWorkspaceSnapshot(snapshot);
+          } catch (storageErr) {
+            const errMsg = storageErr instanceof Error ? storageErr.message : String(storageErr);
+            this.paused = true;
+            this.stopReasonCode = 'STORAGE_ERROR';
+            this.pauseReason = `STORAGE_ERROR: Gagal menyimpan checkpoint antar-batch (${errMsg}).`;
+          }
+          callbacks?.onSnapshotUpdate?.({...snapshot});
         }
       }
-    };
-
-    try {
-      const workers = Array.from({length: Math.min(concurrency, Math.max(1, queue.length))}, () =>
-        worker()
-      );
-      await Promise.all(workers);
     } finally {
-      const finalState: WorkspaceCheckpoint['batchState'] = this.cancelled
-        ? 'CANCELLED'
-        : this.paused
-          ? 'PAUSED'
-          : 'COMPLETED';
-      snapshot.checkpoint = this.buildCheckpoint(snapshot, finalState, 0, 0, 0);
-      await repository.saveWorkspaceSnapshot(snapshot);
+      const remainingQueueCount = Object.values(snapshot.jobs).filter((j) =>
+        isResumableJobStatus(j.status)
+      ).length;
+
+      let finalState: WorkspaceCheckpoint['batchState'];
+      if (this.cancelled) {
+        finalState = 'CANCELLED';
+        if (this.stopReasonCode === 'NONE') this.stopReasonCode = 'USER_CANCELLED';
+      } else if (this.paused || remainingQueueCount > 0) {
+        finalState = 'PAUSED';
+        if (this.stopReasonCode === 'NONE' && remainingQueueCount > 0) {
+          this.stopReasonCode = 'INTERRUPTED_REFRESH';
+          this.pauseReason =
+            this.pauseReason ||
+            `Masih terdapat ${remainingQueueCount} grup antrean yang belum selesai.`;
+        }
+      } else {
+        finalState = 'COMPLETED';
+        this.stopReasonCode = 'NONE';
+        this.pauseReason = null;
+      }
+
+      snapshot.checkpoint = this.buildCheckpoint(snapshot, finalState, counters);
+      try {
+        await repository.saveWorkspaceSnapshot(snapshot);
+      } catch (storageErr) {
+        const errMsg = storageErr instanceof Error ? storageErr.message : String(storageErr);
+        callbacks?.onStorageWarning?.(`Gagal menyimpan checkpoint akhir: ${errMsg}`);
+      }
       callbacks?.onSnapshotUpdate?.({...snapshot});
       this.running = false;
     }

@@ -6,6 +6,7 @@ import {
   BackendSlotManager,
   SecretManagerUnavailableError,
   classifyGoogleMapsHttpError,
+  createUpstreamTimeoutSignal,
   scrubServerSecretText,
 } from './src/server/slotManager';
 
@@ -328,8 +329,9 @@ export async function createApp(
     }
 
     const startedAt = Date.now();
+    const fetchImpl = slotManager.getFetchImpl();
     try {
-      const upstream = await fetch('https://places.googleapis.com/v1/places:searchText', {
+      const upstream = await fetchImpl('https://places.googleapis.com/v1/places:searchText', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -342,6 +344,7 @@ export async function createApp(
           regionCode: 'ID',
           maxResultCount: 1,
         }),
+        signal: createUpstreamTimeoutSignal(slotManager.getUpstreamTimeoutMs()),
       });
       const durationMs = Date.now() - startedAt;
 
@@ -360,10 +363,19 @@ export async function createApp(
           httpStatus: upstream.status,
           statusCode: data.error?.status,
           message: data.error?.message,
+          service: 'PLACES_API_NEW',
         });
         if (cls.pauseQueueImmediately) {
           slotManager.recordSlotError(slotId, cls.category, data.error?.message || cls.userGuidance);
         }
+        slotManager.recordLiveServiceOutcome({
+          slotId,
+          service: 'PLACES_API_NEW',
+          ok: false,
+          latencyMs: durationMs,
+          errorCategory: cls.category,
+          message: data.error?.message || cls.userGuidance,
+        });
         const failover = cls.allowFailoverRotation
           ? await slotManager.trySafeFailoverOnError(slotId, cls.category)
           : {switched: false, newSlotId: null, reason: ''};
@@ -389,6 +401,10 @@ export async function createApp(
         res.status(upstream.status).json({
           error: {
             code: cls.category,
+            service: 'PLACES_API_NEW',
+            activeSlotId: slotId,
+            retryable: cls.retryable,
+            pauseQueueImmediately: cls.pauseQueueImmediately,
             message: scrubServerSecretText(data.error?.message || cls.userGuidance),
             guidance: cls.userGuidance,
             correlationId: logRec.correlationId,
@@ -397,6 +413,13 @@ export async function createApp(
         });
         return;
       }
+
+      slotManager.recordLiveServiceOutcome({
+        slotId,
+        service: 'PLACES_API_NEW',
+        ok: true,
+        latencyMs: durationMs,
+      });
 
       const logRec = slotManager.recordPhysicalLog({
         routeGroupId,
@@ -418,7 +441,7 @@ export async function createApp(
 
       const top = data.places?.[0];
       if (!top || !top.location || typeof top.location.latitude !== 'number' || typeof top.location.longitude !== 'number') {
-        res.json({place: null, correlationId: logRec.correlationId});
+        res.json({place: null, correlationId: logRec.correlationId, slotId, slotAlias: slot.alias});
         return;
       }
 
@@ -436,6 +459,22 @@ export async function createApp(
       });
     } catch (err) {
       const durationMs = Date.now() - startedAt;
+      const errMsg = err instanceof Error ? `${err.name}: ${err.message}` : 'Upstream Places API failed.';
+      const cls = classifyGoogleMapsHttpError({
+        message: errMsg,
+        service: 'PLACES_API_NEW',
+      });
+      const resolvedCat =
+        cls.category === 'UNKNOWN_PROVIDER_ERROR' ? 'NETWORK_TEMPORARY_ERROR' : cls.category;
+      const httpCode = resolvedCat === 'NETWORK_TIMEOUT' ? 504 : 502;
+      slotManager.recordLiveServiceOutcome({
+        slotId,
+        service: 'PLACES_API_NEW',
+        ok: false,
+        latencyMs: durationMs,
+        errorCategory: resolvedCat,
+        message: errMsg,
+      });
       slotManager.recordPhysicalLog({
         routeGroupId,
         segmentId: null,
@@ -447,15 +486,22 @@ export async function createApp(
         cacheOutcome: 'MISS',
         retryCount: 0,
         durationMs,
-        httpStatus: 504,
-        providerErrorCode: 'NETWORK_TEMPORARY_ERROR',
+        httpStatus: httpCode,
+        providerErrorCode: resolvedCat,
         actuallySentToGoogle: true,
         physicalRequestCount: 1,
-        note: 'Timeout jaringan saat menghubungi Places API.',
+        note:
+          resolvedCat === 'NETWORK_TIMEOUT'
+            ? 'Network timeout saat menghubungi Places API (New).'
+            : 'Gangguan jaringan sementara saat menghubungi Places API (New).',
       });
-      res.status(504).json({
+      res.status(httpCode).json({
         error: {
-          code: 'NETWORK_TEMPORARY_ERROR',
+          code: resolvedCat,
+          service: 'PLACES_API_NEW',
+          activeSlotId: slotId,
+          retryable: true,
+          pauseQueueImmediately: false,
           message: scrubServerSecretText(err instanceof Error ? err.message : 'Upstream Places API failed.'),
         },
       });
@@ -525,8 +571,9 @@ export async function createApp(
     ].join(',');
 
     const startedAt = Date.now();
+    const fetchImpl = slotManager.getFetchImpl();
     try {
-      const upstream = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+      const upstream = await fetchImpl('https://routes.googleapis.com/directions/v2:computeRoutes', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -534,6 +581,7 @@ export async function createApp(
           'X-Goog-FieldMask': fieldMask,
         },
         body: JSON.stringify(body),
+        signal: createUpstreamTimeoutSignal(slotManager.getUpstreamTimeoutMs()),
       });
       const durationMs = Date.now() - startedAt;
 
@@ -547,10 +595,19 @@ export async function createApp(
           httpStatus: upstream.status,
           statusCode: data.error?.status,
           message: data.error?.message,
+          service: 'ROUTES_API_V2',
         });
         if (cls.pauseQueueImmediately) {
           slotManager.recordSlotError(slotId, cls.category, data.error?.message || cls.userGuidance);
         }
+        slotManager.recordLiveServiceOutcome({
+          slotId,
+          service: 'ROUTES_API_V2',
+          ok: false,
+          latencyMs: durationMs,
+          errorCategory: cls.category,
+          message: data.error?.message || cls.userGuidance,
+        });
         const failover = cls.allowFailoverRotation
           ? await slotManager.trySafeFailoverOnError(slotId, cls.category)
           : {switched: false, newSlotId: null, reason: ''};
@@ -576,6 +633,10 @@ export async function createApp(
         res.status(upstream.status).json({
           error: {
             code: cls.category,
+            service: 'ROUTES_API_V2',
+            activeSlotId: slotId,
+            retryable: cls.retryable,
+            pauseQueueImmediately: cls.pauseQueueImmediately,
             message: scrubServerSecretText(data.error?.message || cls.userGuidance),
             guidance: cls.userGuidance,
             correlationId: logRec.correlationId,
@@ -584,6 +645,13 @@ export async function createApp(
         });
         return;
       }
+
+      slotManager.recordLiveServiceOutcome({
+        slotId,
+        service: 'ROUTES_API_V2',
+        ok: true,
+        latencyMs: durationMs,
+      });
 
       const logRec = slotManager.recordPhysicalLog({
         routeGroupId,
@@ -611,6 +679,22 @@ export async function createApp(
       });
     } catch (err) {
       const durationMs = Date.now() - startedAt;
+      const errMsg = err instanceof Error ? `${err.name}: ${err.message}` : 'Upstream Routes API failed.';
+      const cls = classifyGoogleMapsHttpError({
+        message: errMsg,
+        service: 'ROUTES_API_V2',
+      });
+      const resolvedCat =
+        cls.category === 'UNKNOWN_PROVIDER_ERROR' ? 'NETWORK_TEMPORARY_ERROR' : cls.category;
+      const httpCode = resolvedCat === 'NETWORK_TIMEOUT' ? 504 : 502;
+      slotManager.recordLiveServiceOutcome({
+        slotId,
+        service: 'ROUTES_API_V2',
+        ok: false,
+        latencyMs: durationMs,
+        errorCategory: resolvedCat,
+        message: errMsg,
+      });
       slotManager.recordPhysicalLog({
         routeGroupId,
         segmentId,
@@ -622,15 +706,22 @@ export async function createApp(
         cacheOutcome: 'MISS',
         retryCount: 0,
         durationMs,
-        httpStatus: 504,
-        providerErrorCode: 'NETWORK_TEMPORARY_ERROR',
+        httpStatus: httpCode,
+        providerErrorCode: resolvedCat,
         actuallySentToGoogle: true,
         physicalRequestCount: 1,
-        note: 'Timeout jaringan saat menghubungi Routes API.',
+        note:
+          resolvedCat === 'NETWORK_TIMEOUT'
+            ? 'Network timeout saat menghubungi Routes API v2.'
+            : 'Gangguan jaringan sementara saat menghubungi Routes API v2.',
       });
-      res.status(504).json({
+      res.status(httpCode).json({
         error: {
-          code: 'NETWORK_TEMPORARY_ERROR',
+          code: resolvedCat,
+          service: 'ROUTES_API_V2',
+          activeSlotId: slotId,
+          retryable: true,
+          pauseQueueImmediately: false,
           message: scrubServerSecretText(err instanceof Error ? err.message : 'Upstream Routes API failed.'),
         },
       });
@@ -682,8 +773,9 @@ export async function createApp(
     }
 
     const startedAt = Date.now();
+    const fetchImpl = slotManager.getFetchImpl();
     try {
-      const upstream = await fetch(
+      const upstream = await fetchImpl(
         'https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix',
         {
           method: 'POST',
@@ -697,6 +789,7 @@ export async function createApp(
             destinations: [{waypoint: destWp}],
             travelMode,
           }),
+          signal: createUpstreamTimeoutSignal(slotManager.getUpstreamTimeoutMs()),
         }
       );
       const durationMs = Date.now() - startedAt;
@@ -710,10 +803,14 @@ export async function createApp(
           httpStatus: upstream.status,
           statusCode: errObj?.status,
           message: errObj?.message,
+          service: 'ROUTE_MATRIX_V2',
         });
         if (cls.pauseQueueImmediately) {
           slotManager.recordSlotError(slotId, cls.category, errObj?.message || cls.userGuidance);
         }
+        const failover = cls.allowFailoverRotation
+          ? await slotManager.trySafeFailoverOnError(slotId, cls.category)
+          : {switched: false, newSlotId: null, reason: ''};
         slotManager.recordPhysicalLog({
           routeGroupId: null,
           segmentId: null,
@@ -729,12 +826,19 @@ export async function createApp(
           providerErrorCode: cls.category,
           actuallySentToGoogle: true,
           physicalRequestCount: 1,
-          note: cls.userGuidance,
+          note: failover.switched
+            ? `${cls.userGuidance} Failover aman dialihkan ke ${failover.newSlotId}.`
+            : cls.userGuidance,
         });
         res.status(upstream.status).json({
           error: {
             code: cls.category,
+            service: 'ROUTE_MATRIX_V2',
+            activeSlotId: slotId,
+            retryable: cls.retryable,
+            pauseQueueImmediately: cls.pauseQueueImmediately,
             message: scrubServerSecretText(errObj?.message || cls.userGuidance),
+            failoverSwitchedToSlotId: failover.switched ? failover.newSlotId : null,
           },
         });
         return;
@@ -758,11 +862,41 @@ export async function createApp(
         note: `Route Matrix sukses (${origins.length} billable elements).`,
       });
 
-      res.json({elements: Array.isArray(data) ? data : []});
+      res.json({elements: Array.isArray(data) ? data : [], slotId});
     } catch (err) {
-      res.status(504).json({
+      const durationMs = Date.now() - startedAt;
+      const errMsg = err instanceof Error ? `${err.name}: ${err.message}` : 'Upstream Route Matrix failed.';
+      const cls = classifyGoogleMapsHttpError({
+        message: errMsg,
+        service: 'ROUTE_MATRIX_V2',
+      });
+      const resolvedCat =
+        cls.category === 'UNKNOWN_PROVIDER_ERROR' ? 'NETWORK_TEMPORARY_ERROR' : cls.category;
+      const httpCode = resolvedCat === 'NETWORK_TIMEOUT' ? 504 : 502;
+      slotManager.recordPhysicalLog({
+        routeGroupId: null,
+        segmentId: null,
+        slotId,
+        slotAlias: slot.alias,
+        projectLabel: slot.projectLabel,
+        service: 'ROUTE_MATRIX_V2',
+        operation: `computeRouteMatrix:${travelMode}(${origins.length})`,
+        cacheOutcome: 'MISS',
+        retryCount: 0,
+        durationMs,
+        httpStatus: httpCode,
+        providerErrorCode: resolvedCat,
+        actuallySentToGoogle: true,
+        physicalRequestCount: 1,
+        note: 'Timeout atau gangguan jaringan saat menghubungi Route Matrix v2.',
+      });
+      res.status(httpCode).json({
         error: {
-          code: 'NETWORK_TEMPORARY_ERROR',
+          code: resolvedCat,
+          service: 'ROUTE_MATRIX_V2',
+          activeSlotId: slotId,
+          retryable: true,
+          pauseQueueImmediately: false,
           message: scrubServerSecretText(err instanceof Error ? err.message : 'Upstream Route Matrix failed.'),
         },
       });

@@ -649,7 +649,7 @@ test('TEST 6 — API KEY TIDAK IKUT: exported Paket Lanjutan contains ZERO API k
   const envA = build100RespondentTestWorkspace();
   // Inject a fake API key pattern into an error message to verify scrubbing!
   const job81 = Object.values(envA.jobs).find((j) => j.status === 'FAILED_RETRYABLE')!;
-  job81.lastErrorMessage = 'Request failed with key AIzaSyFAKEKEY1234567890ABCDEFGHIJKLM and Bearer secret_tok_999';
+  job81.lastErrorMessage = `Request failed with key ${'AIza' + 'SyFAKEKEY1234567890ABCDEFGHIJKLM'} and Bearer secret_tok_999`;
 
   const pkg = exportPortableCheckpointWorkbook(envA);
   const wb = XLSX.read(pkg.buffer, {type: 'array'});

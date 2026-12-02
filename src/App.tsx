@@ -2,8 +2,13 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   BatchJobRunner,
   buildPreflightSummary,
+  buildStopReasonDiagnostics,
+  computeRespondentCheckpointCursor,
+  computeRespondentQueueCounts,
   initializeJobsForGroups,
   isOfficialValidStatus,
+  isResumableJobStatus,
+  rebuildQueueAndCheckpoint,
   switchProviderConnection,
   validateAndImportLegacyCacheJson,
 } from './automation/jobScheduler';
@@ -17,10 +22,12 @@ import {UploadStage} from './components/UploadStage';
 import type {
   ApiSlotId,
   ApiSlotsSummaryResponse,
+  CheckpointStopReasonCode,
   ConflictResolutionChoice,
   LogicalColumnRole,
   NonSecretAppSettings,
   PersistedWorkspaceSnapshot,
+  ProviderErrorCategory,
   ProviderExportLicensePolicy,
 } from './domain/types';
 import {buildCarbonEmissionFinalWorkbook} from './exporters/carbonEmissionExporter';
@@ -97,6 +104,20 @@ export function App() {
       setProviderHealth(health);
       if (slots) {
         setSlotsSummary(slots);
+        const serverActive = slots.slots.find((s) => s.slotId === slots.activeSlotId);
+        const cur = snapshotRef.current;
+        if (serverActive && cur.settings.activeSlotId !== serverActive.slotId) {
+          const updated: PersistedWorkspaceSnapshot = {
+            ...cur,
+            settings: {
+              ...cur.settings,
+              activeSlotId: serverActive.slotId,
+              providerProjectScopeLabel: serverActive.projectLabel || serverActive.alias,
+            },
+          };
+          setSnapshot(updated);
+          void defaultWorkspaceRepository.saveWorkspaceSnapshot(updated);
+        }
       }
     } finally {
       setIsCheckingHealth(false);
@@ -105,17 +126,49 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-    defaultWorkspaceRepository.loadWorkspaceSnapshot().then((loaded) => {
+    defaultWorkspaceRepository.loadWorkspaceSnapshot().then(async (loaded) => {
       if (!active) return;
-      setSnapshot(loaded);
+
+      // Auto-recover interrupted session AND reconcile any CLASSIFIED_READY respondents into QUEUED
+      // STRICT: NEVER reset completed valid results or physical API counters!
+      let normalized = loaded;
+      const wasRunning = loaded.checkpoint?.batchState === 'RUNNING';
       if (loaded.metadata && loaded.rows.length > 0) {
-        const hasResults = Object.keys(loaded.results).length > 0;
-        setActiveStage(hasResults ? 'results' : 'calculate');
+        normalized = rebuildQueueAndCheckpoint(loaded);
+        if (wasRunning || !loaded.checkpoint || !loaded.checkpoint.queueCounts) {
+          await defaultWorkspaceRepository.saveWorkspaceSnapshot(normalized);
+        }
+        if (!active) return;
+        const pendingCount = normalized.checkpoint?.pendingJobs || 0;
+        if (wasRunning) {
+          setStatusNotice(
+            pendingCount > 0
+              ? `Sesi sebelumnya terhenti saat berjalan; checkpoint dipulihkan (${pendingCount} grup belum selesai, hasil valid tetap aman). Klik LANJUTKAN PERHITUNGAN.`
+              : 'Seluruh progres valid sebelumnya telah dipulihkan dari IndexedDB.'
+          );
+        }
+      }
+
+      setSnapshot(normalized);
+      if (normalized.metadata && normalized.rows.length > 0) {
+        const hasPendingOrPaused =
+          normalized.checkpoint?.batchState === 'PAUSED' ||
+          normalized.checkpoint?.batchState === 'CANCELLED' ||
+          (normalized.checkpoint?.pendingJobs || 0) > 0;
+        const hasResults = Object.keys(normalized.results).length > 0;
+        setActiveStage(hasPendingOrPaused ? 'calculate' : hasResults ? 'results' : 'calculate');
       }
     });
     fetchPublicSeedRouteCache().then((store) => {
       if (!active) return;
       setSeedCache(store);
+      if (!runnerRef.current?.isRunning()) {
+        setSnapshot((prev) =>
+          prev.metadata && prev.rows.length > 0
+            ? rebuildQueueAndCheckpoint(prev, store)
+            : prev
+        );
+      }
     });
     void refreshServerState();
     return () => {
@@ -169,19 +222,25 @@ export function App() {
           destination: prev.settings.destination,
         });
 
-        const next: PersistedWorkspaceSnapshot = {
-          ...prev,
-          metadata: parsed.metadata,
-          rows: grouped.rows,
-          routeGroups: grouped.routeGroups,
-          jobs,
-          checkpoint: null,
-        };
+        const next = rebuildQueueAndCheckpoint(
+          {
+            ...prev,
+            metadata: parsed.metadata,
+            rows: grouped.rows,
+            routeGroups: grouped.routeGroups,
+            jobs,
+            checkpoint: null,
+          },
+          seedCache
+        );
 
         await persistAndSet(next);
         setActiveStage('upload');
+        const queuedCount =
+          (next.checkpoint?.queueCounts?.QUEUED || 0) +
+          (next.checkpoint?.queueCounts?.CLASSIFIED_READY || 0);
         setStatusNotice(
-          `File "${fileName}" berhasil dimuat (${grouped.rows.length} baris, ${grouped.routeGroups.length} grup rute unik, 0 API call).`
+          `File "${fileName}" berhasil dimuat (${grouped.rows.length} baris, ${grouped.routeGroups.length} grup rute unik, ${queuedCount} responden masuk antrean otomatis, 0 API call).`
         );
       } catch (err) {
         setImportError(err instanceof Error ? err.message : 'Gagal memproses file master.');
@@ -287,14 +346,19 @@ export function App() {
         destination: prev.settings.destination,
       });
 
-      await persistAndSet({
-        ...prev,
-        metadata: nextMeta,
-        rows: grouped.rows,
-        routeGroups: grouped.routeGroups,
-        jobs: nextJobs,
-        checkpoint: null,
-      });
+      await persistAndSet(
+        rebuildQueueAndCheckpoint(
+          {
+            ...prev,
+            metadata: nextMeta,
+            rows: grouped.rows,
+            routeGroups: grouped.routeGroups,
+            jobs: nextJobs,
+            checkpoint: null,
+          },
+          seedCache
+        )
+      );
     },
     [rawMatricesBySheet, persistAndSet, seedCache]
   );
@@ -335,13 +399,18 @@ export function App() {
         });
       }
 
-      await persistAndSet({
+      const updatedSnap: PersistedWorkspaceSnapshot = {
         ...prev,
         rows: nextRows,
         routeGroups: nextGroups,
         jobs: nextJobs,
         settings: nextSettings,
-      });
+      };
+      await persistAndSet(
+        prev.metadata && nextRows.length > 0
+          ? rebuildQueueAndCheckpoint(updatedSnap, seedCache)
+          : updatedSnap
+      );
     },
     [persistAndSet, seedCache]
   );
@@ -514,14 +583,19 @@ export function App() {
           })
         : prev.jobs;
 
-      await persistAndSet({
+      const nextSnap: PersistedWorkspaceSnapshot = {
         ...prev,
         results: mergedResults,
         placeResolutions: mergedPlaces,
         historicalReferences: mergedHistorical,
         jobs: nextJobs,
         legacyImportReports: [...prev.legacyImportReports.slice(-9), validated.report],
-      });
+      };
+      await persistAndSet(
+        prev.metadata && prev.rows.length > 0
+          ? rebuildQueueAndCheckpoint(nextSnap, seedCache)
+          : nextSnap
+      );
 
       setStatusNotice(validated.report.summaryNote);
     },
@@ -569,20 +643,175 @@ export function App() {
   const handleStartBatch = useCallback(
     async (useDryRun: boolean) => {
       if (isBatchRunning) return;
-      if (!useDryRun && !providerHealth?.proxyConfigured) {
-        setStatusNotice(
-          'Mode LIVE belum siap: atur secret Google Maps API di server dan uji koneksi di Pengaturan terlebih dahulu (tidak ada fallback diam-diam ke simulasi).'
-        );
-        return;
-      }
 
-      const current = structuredClone(snapshotRef.current);
+      let current = structuredClone(snapshotRef.current);
       if (!current.metadata || current.routeGroups.length === 0) return;
+
+      if (!useDryRun) {
+        setIsCheckingHealth(true);
+        let latestHealth = providerHealth;
+        let latestSlots = slotsSummary;
+        try {
+          latestHealth = await proxyGateway.healthCheck();
+          latestSlots = await proxyGateway.getSlotsSummary().catch(() => latestSlots);
+          setProviderHealth(latestHealth);
+          if (latestSlots) setSlotsSummary(latestSlots);
+        } finally {
+          setIsCheckingHealth(false);
+        }
+
+        if (!latestHealth?.proxyConfigured) {
+          setStatusNotice(
+            'Mode LIVE belum siap: atur secret Google Maps API di server dan uji koneksi di Pengaturan terlebih dahulu (tidak ada fallback diam-diam ke simulasi).'
+          );
+          return;
+        }
+
+        const activeSlotId =
+          latestSlots?.activeSlotId || latestHealth.activeSlotId || current.settings.activeSlotId || 'SLOT_01';
+
+        // Always verify both Places API and Routes API before running if UNTESTED or ERROR!
+        if (!latestHealth.liveVerified) {
+          setTestingSlotId(activeSlotId);
+          try {
+            let probeRes = await proxyGateway.testSlot(activeSlotId);
+            setSlotsSummary(probeRes.summary);
+            latestHealth = await proxyGateway.healthCheck();
+            setProviderHealth(latestHealth);
+
+            if (!probeRes.ok) {
+              const failedProbe =
+                probeRes.placesProbe.state !== 'OK'
+                  ? probeRes.placesProbe
+                  : probeRes.routesProbe;
+              const failedServiceHint =
+                probeRes.placesProbe.state !== 'OK' ? 'PLACES_API_NEW' : 'ROUTES_API_V2';
+              const failedCode = (failedProbe.errorCode || probeRes.slot.lastErrorCategory || 'SERVICE_UNVERIFIED') as ProviderErrorCategory;
+
+              // Strictly allow safe failover ONLY for auth/config/enablement errors on configured standby project
+              // NEVER failover to bypass QUOTA_EXCEEDED, BILLING_DISABLED, or RATE_LIMITED!
+              const failoverEligible =
+                probeRes.summary.failoverPolicy.safeFailoverEnabled &&
+                (failedCode === 'KEY_INVALID' ||
+                  failedCode === 'AUTHENTICATION' ||
+                  failedCode === 'API_NOT_ENABLED' ||
+                  failedCode === 'PERMISSION' ||
+                  failedCode === 'PROJECT_CONFIGURATION_ERROR') &&
+                Boolean(probeRes.summary.failoverPolicy.nextEligibleStandbySlotId);
+
+              let failoverSucceeded = false;
+              if (failoverEligible && probeRes.summary.failoverPolicy.nextEligibleStandbySlotId) {
+                const standbyId = probeRes.summary.failoverPolicy.nextEligibleStandbySlotId;
+                const standbyProbe = await proxyGateway.testSlot(standbyId);
+                setSlotsSummary(standbyProbe.summary);
+                if (standbyProbe.ok) {
+                  const completedCount = Object.values(current.jobs).filter(
+                    (j) => j.status === 'COMPLETED' || j.status === 'COMPLETED_FROM_CACHE'
+                  ).length;
+                  const retryableCount = Object.values(current.jobs).filter((j) =>
+                    isResumableJobStatus(j.status)
+                  ).length;
+                  const actRes = await proxyGateway.activateSlot(standbyId, {
+                    reason: `Failover aman sebelum batch dimulai karena ${activeSlotId} gagal (${failedCode}).`,
+                    resumedJobCount: retryableCount,
+                    preservedCompletedCount: completedCount,
+                  });
+                  setSlotsSummary(actRes.summary);
+                  current = switchProviderConnection(current, {
+                    slotId: standbyId,
+                    slotAlias: actRes.slot.alias,
+                    projectLabel: actRes.slot.projectLabel,
+                    reason: `Failover aman ke ${standbyId} karena ${activeSlotId} gagal (${failedCode}).`,
+                  }).snapshot;
+                  latestHealth = await proxyGateway.healthCheck();
+                  setProviderHealth(latestHealth);
+                  failoverSucceeded = true;
+                  setStatusNotice(
+                    `Slot ${activeSlotId} bermasalah (${failedCode}); beralih aman ke ${standbyId} (${actRes.slot.alias}) sebelum melanjutkan antrean.`
+                  );
+                } else {
+                  probeRes = standbyProbe;
+                }
+              }
+
+              if (!failoverSucceeded) {
+                const diag = buildStopReasonDiagnostics(
+                  failedCode as CheckpointStopReasonCode,
+                  failedProbe.message,
+                  failedServiceHint
+                );
+                const datasetFingerprint = current.metadata?.datasetFingerprint || '';
+                const reconciledJobs = initializeJobsForGroups({
+                  datasetFingerprint,
+                  routeGroups: current.routeGroups,
+                  existingJobs: current.jobs,
+                  results: current.results,
+                  seedCache,
+                  destination: current.settings.destination,
+                });
+                const pendingCount = Object.values(reconciledJobs).filter((j) =>
+                  isResumableJobStatus(j.status)
+                ).length;
+                const cursor = computeRespondentCheckpointCursor({
+                  ...current,
+                  jobs: reconciledJobs,
+                });
+                const queueCounts = computeRespondentQueueCounts({
+                  ...current,
+                  jobs: reconciledJobs,
+                });
+                const blockedCheckpoint = {
+                  datasetFingerprint,
+                  updatedAt: new Date().toISOString(),
+                  batchState: 'PAUSED' as const,
+                  pauseReason: diag.stopReasonMessage,
+                  completedJobs: Object.values(reconciledJobs).filter((j) => j.status === 'COMPLETED').length,
+                  cacheHitJobs: Object.values(reconciledJobs).filter((j) => j.status === 'COMPLETED_FROM_CACHE').length,
+                  reviewJobs: Object.values(reconciledJobs).filter((j) => j.status === 'NEEDS_REVIEW').length,
+                  skippedJobs: Object.values(reconciledJobs).filter((j) => j.status === 'SKIPPED').length,
+                  failedJobs: Object.values(reconciledJobs).filter(
+                    (j) => j.status === 'FAILED_RETRYABLE' || j.status === 'FAILED_FINAL'
+                  ).length,
+                  pendingJobs: pendingCount,
+                  physicalRequestsUsedInScope: current.checkpoint?.physicalRequestsUsedInScope || 0,
+                  physicalPlacesRequestsUsed: current.checkpoint?.physicalPlacesRequestsUsed || 0,
+                  physicalRoutesRequestsUsed: current.checkpoint?.physicalRoutesRequestsUsed || 0,
+                  billableElementsUsedInScope: current.checkpoint?.billableElementsUsedInScope || 0,
+                  providerProjectScopeId: `${current.settings.providerProjectScopeLabel}#v${current.settings.providerConnectionVersion}`,
+                  activeSlotId: activeSlotId,
+                  activeSlotAlias: probeRes.slot.alias,
+                  lastCompletedRespondentId: cursor.lastCompletedRespondentId,
+                  lastCompletedRouteGroupId: cursor.lastCompletedRouteGroupId,
+                  nextPendingRespondentId: cursor.nextPendingRespondentId,
+                  nextPendingRouteGroupId: cursor.nextPendingRouteGroupId,
+                  stopReasonCode: diag.stopReasonCode,
+                  stopReasonMessage: diag.stopReasonMessage,
+                  canAutoContinue: diag.canAutoContinue,
+                  requiredAction: diag.requiredAction,
+                  queueCounts,
+                };
+                await persistAndSet({
+                  ...current,
+                  jobs: reconciledJobs,
+                  checkpoint: blockedCheckpoint,
+                });
+                setStatusNotice(
+                  `Slot ${activeSlotId} gagal verifikasi (${diag.stopReasonCode}): ${diag.stopReasonMessage} ${diag.requiredAction}`
+                );
+                return;
+              }
+            }
+          } finally {
+            setTestingSlotId(null);
+          }
+        }
+      }
 
       const gateway = useDryRun ? new MockMapsGateway({delayMs: 8}) : proxyGateway;
       const runner = new BatchJobRunner({
         resultSourceMode: useDryRun ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE',
         baseBackoffMs: useDryRun ? 40 : 600,
+        batchSize: 25,
       });
       runnerRef.current = runner;
       setIsBatchRunning(true);
@@ -607,6 +836,12 @@ export function App() {
             onStorageWarning: (warn) => {
               setStorageWarning(warn);
             },
+            onSlotFailoverSwitched: ({fromSlotId, toSlotId, category}) => {
+              setStatusNotice(
+                `Slot ${fromSlotId} mengalami ${category}; failover aman berpindah ke ${toSlotId} dan melanjutkan antrean.`
+              );
+              void refreshServerState();
+            },
           },
         });
         setSnapshot({
@@ -620,7 +855,11 @@ export function App() {
           setStatusNotice(
             useDryRun
               ? `Simulasi Dry-Run selesai (0 permintaan ke Google Maps API). ${finalSnap.checkpoint.cacheHitJobs || 0} grup valid dari Cache (Layer 1/2); sisanya diberi label SIMULASI_BUKAN_HASIL_VALID.`
-              : 'Perhitungan LIVE Google Maps selesai dan tersimpan di IndexedDB.'
+              : 'Perhitungan LIVE Google Maps selesai untuk seluruh antrean dan tersimpan di IndexedDB.'
+          );
+        } else if (finalSnap.checkpoint?.batchState === 'PAUSED') {
+          setStatusNotice(
+            `Proses berhenti pada ${finalSnap.checkpoint.stopReasonCode || 'PAUSED'}: ${finalSnap.checkpoint.stopReasonMessage || finalSnap.checkpoint.pauseReason || ''} ${finalSnap.checkpoint.requiredAction || ''}`.trim()
           );
         }
         await refreshServerState();
@@ -629,7 +868,7 @@ export function App() {
         runnerRef.current = null;
       }
     },
-    [isBatchRunning, providerHealth?.proxyConfigured, proxyGateway, seedCache, refreshServerState]
+    [isBatchRunning, providerHealth, slotsSummary, proxyGateway, seedCache, refreshServerState, persistAndSet]
   );
 
   const handlePauseBatch = useCallback(() => {
@@ -865,12 +1104,21 @@ export function App() {
             providerHealth={providerHealth}
             slotsSummary={slotsSummary}
             isRunning={isBatchRunning}
+            isTestingSlot={testingSlotId !== null}
             storageWarning={storageWarning}
             exportLicensePolicy={exportLicensePolicy}
             onChangeExportLicensePolicy={setExportLicensePolicy}
             onStartBatch={handleStartBatch}
             onPauseBatch={handlePauseBatch}
             onCancelBatch={handleCancelBatch}
+            onTestActiveSlot={() =>
+              void handleTestSlot(
+                slotsSummary?.activeSlotId ||
+                  providerHealth?.activeSlotId ||
+                  snapshot.settings.activeSlotId ||
+                  'SLOT_01'
+              )
+            }
             onExportPortableCheckpoint={() => void handleExportPortableCheckpoint()}
             onImportPortableFile={(file) => void handleSelectPortableImportFile(file)}
             onExportCarbonEmission={handleExportCarbonEmission}

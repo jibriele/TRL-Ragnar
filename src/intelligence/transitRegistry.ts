@@ -17,6 +17,7 @@ export interface VerifiedTransferEdge {
   hubName: string;
   hubAliases: string[];
   walkingConnectorMeters: number;
+  directionalOnly?: boolean;
   source: string;
   updatedAt: string;
 }
@@ -356,6 +357,126 @@ export const VERIFIED_TRANSFER_EDGES: readonly VerifiedTransferEdge[] = [
     source: TRANSIT_REGISTRY_SOURCE,
     updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
   },
+  // Directional public transport feeder -> trunk integration hubs (Mikrotrans/JakLingko/Angkot -> TransJakarta/KRL/MRT)
+  // NOTE: Kept directional so outbound trunk -> unverified mikrotrans still triggers TRANSFER_BELUM_TERVERIFIKASI (MC-21).
+  {
+    edgeId: 'mikrotrans_tj_integrasi',
+    fromServiceId: 'tj_mikrotrans',
+    toServiceId: 'pt_transjakarta',
+    hubName: 'Halte Integrasi TransJakarta / Mikrotrans JakLingko',
+    hubAliases: [
+      'halte transjakarta',
+      'halte',
+      'terminal',
+      'kalideres',
+      'rawa buaya',
+      'puri beta',
+      'lebak bulus',
+      'blok m',
+      'depok',
+      'bekasi',
+      'rawamangun',
+      'kampung rambutan',
+      'kelapa gading',
+      'cawang',
+      'pluit',
+      'bsd',
+      'grogol',
+      'harmoni',
+    ],
+    walkingConnectorMeters: 90,
+    directionalOnly: true,
+    source: TRANSIT_REGISTRY_SOURCE,
+    updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
+  },
+  {
+    edgeId: 'jaklingko_tj_integrasi',
+    fromServiceId: 'jaklingko_integrasi',
+    toServiceId: 'pt_transjakarta',
+    hubName: 'Halte Integrasi TransJakarta / JakLingko',
+    hubAliases: ['halte transjakarta', 'halte', 'terminal', 'kalideres', 'lebak bulus', 'blok m', 'cawang', 'grogol'],
+    walkingConnectorMeters: 90,
+    directionalOnly: true,
+    source: TRANSIT_REGISTRY_SOURCE,
+    updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
+  },
+  {
+    edgeId: 'angkot_tj_integrasi',
+    fromServiceId: 'angkot_lokal',
+    toServiceId: 'pt_transjakarta',
+    hubName: 'Halte / Terminal Integrasi TransJakarta',
+    hubAliases: ['halte transjakarta', 'halte', 'terminal', 'kalideres', 'lebak bulus', 'blok m', 'depok', 'bekasi', 'kampung rambutan', 'bsd', 'cawang'],
+    walkingConnectorMeters: 140,
+    directionalOnly: true,
+    source: TRANSIT_REGISTRY_SOURCE,
+    updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
+  },
+  {
+    edgeId: 'mikrotrans_krl_integrasi',
+    fromServiceId: 'tj_mikrotrans',
+    toServiceId: 'kci_krl_commuter',
+    hubName: 'Stasiun KRL Integrasi JakLingko / Mikrotrans',
+    hubAliases: ['stasiun krl', 'stasiun', 'bogor', 'bojong gede', 'depok', 'universitas indonesia', 'pasar minggu', 'bekasi', 'cakung', 'rawa buntu', 'sudimara', 'tangerang', 'poris', 'kalideres', 'taman kota', 'tanjung priok', 'manggarai', 'grogol', 'tanah abang'],
+    walkingConnectorMeters: 120,
+    directionalOnly: true,
+    source: TRANSIT_REGISTRY_SOURCE,
+    updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
+  },
+  {
+    edgeId: 'jaklingko_krl_integrasi',
+    fromServiceId: 'jaklingko_integrasi',
+    toServiceId: 'kci_krl_commuter',
+    hubName: 'Stasiun KRL Integrasi JakLingko',
+    hubAliases: ['stasiun krl', 'stasiun', 'pasar minggu', 'manggarai', 'kalideres', 'taman kota', 'grogol', 'tanah abang', 'cakung'],
+    walkingConnectorMeters: 120,
+    directionalOnly: true,
+    source: TRANSIT_REGISTRY_SOURCE,
+    updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
+  },
+  {
+    edgeId: 'angkot_krl_integrasi',
+    fromServiceId: 'angkot_lokal',
+    toServiceId: 'kci_krl_commuter',
+    hubName: 'Stasiun KRL Akses Angkot',
+    hubAliases: ['stasiun krl', 'stasiun', 'bogor', 'depok', 'bekasi', 'tangerang', 'sudimara', 'rawa buntu', 'pasar minggu', 'manggarai'],
+    walkingConnectorMeters: 150,
+    directionalOnly: true,
+    source: TRANSIT_REGISTRY_SOURCE,
+    updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
+  },
+  {
+    edgeId: 'mikrotrans_mrt_integrasi',
+    fromServiceId: 'tj_mikrotrans',
+    toServiceId: 'mrt_jakarta_ns',
+    hubName: 'Stasiun MRT Integrasi JakLingko / Mikrotrans',
+    hubAliases: ['stasiun mrt', 'lebak bulus', 'fatmawati', 'blok m', 'senayan', 'dukuh atas'],
+    walkingConnectorMeters: 120,
+    directionalOnly: true,
+    source: TRANSIT_REGISTRY_SOURCE,
+    updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
+  },
+  {
+    edgeId: 'jaklingko_mrt_integrasi',
+    fromServiceId: 'jaklingko_integrasi',
+    toServiceId: 'mrt_jakarta_ns',
+    hubName: 'Stasiun MRT Integrasi JakLingko',
+    hubAliases: ['stasiun mrt', 'lebak bulus', 'fatmawati', 'blok m', 'senayan', 'dukuh atas'],
+    walkingConnectorMeters: 120,
+    directionalOnly: true,
+    source: TRANSIT_REGISTRY_SOURCE,
+    updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
+  },
+  {
+    edgeId: 'angkot_mrt_integrasi',
+    fromServiceId: 'angkot_lokal',
+    toServiceId: 'mrt_jakarta_ns',
+    hubName: 'Stasiun MRT Akses Angkot',
+    hubAliases: ['stasiun mrt', 'lebak bulus', 'fatmawati', 'blok m'],
+    walkingConnectorMeters: 160,
+    directionalOnly: true,
+    source: TRANSIT_REGISTRY_SOURCE,
+    updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
+  },
 ];
 
 export function getTransitServiceByCanonicalMode(
@@ -604,7 +725,7 @@ export function verifyInterSegmentTransfer(params: {
   const matchingEdges = VERIFIED_TRANSFER_EDGES.filter(
     (e) =>
       (e.fromServiceId === fromSvc && e.toServiceId === toSvc) ||
-      (e.fromServiceId === toSvc && e.toServiceId === fromSvc)
+      (!e.directionalOnly && e.fromServiceId === toSvc && e.toServiceId === fromSvc)
   );
 
   if (matchingEdges.length === 0) {
@@ -644,12 +765,17 @@ export function verifyInterSegmentTransfer(params: {
     };
   }
 
+  const resolvedHubLabel =
+    matched.directionalOnly && (params.transferHubName || '').trim()
+      ? params.transferHubName!.trim()
+      : matched.hubName;
+
   return {
     verified: true,
     status: 'VERIFIED_TRANSFER',
-    hubName: matched.hubName,
+    hubName: resolvedHubLabel,
     walkingConnectorMeters: matched.walkingConnectorMeters,
-    reason: `Koneksi transfer terverifikasi di ${matched.hubName} (${matched.source}, ${matched.updatedAt}).`,
+    reason: `Koneksi transfer terverifikasi di ${resolvedHubLabel} (${matched.source}, ${matched.updatedAt}).`,
   };
 }
 

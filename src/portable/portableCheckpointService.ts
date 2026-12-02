@@ -26,9 +26,12 @@ import {
   type WorkbookImportMetadata,
 } from '../domain/types';
 import {
+  computeRespondentCheckpointCursor,
+  computeRespondentQueueCounts,
   initializeJobsForGroups,
   isCacheEntryFresh,
   isOfficialValidStatus,
+  isResumableJobStatus,
 } from '../automation/jobScheduler';
 import {isPiiColumnName} from '../importers/masterImporter';
 import {resolveGeographicOrigin} from '../intelligence/geographicIntelligence';
@@ -2400,21 +2403,31 @@ export function applyPortableCheckpointImport(params: {
         }
       : buildReconstructedMetadata({preview, rows: grouped.rows});
 
-  const nextSnapshot: PersistedWorkspaceSnapshot = {
+  const preCursorSnapshot: PersistedWorkspaceSnapshot = {
     ...activeSnapshot,
     metadata: nextMetadata,
     rows: grouped.rows,
     routeGroups: grouped.routeGroups,
     jobs: finalJobs,
     results: mergedResults,
+  };
+  const cursor = computeRespondentCheckpointCursor(preCursorSnapshot);
+  const queueCounts = computeRespondentQueueCounts(preCursorSnapshot);
+  const pendingJobCount = Object.values(finalJobs).filter((j) =>
+    isResumableJobStatus(j.status)
+  ).length;
+  const hasQueuedWork = queuedForCalculation > 0 || pendingJobCount > 0;
+  const importPauseMsg = hasQueuedWork
+    ? `Diimpor dari Paket Lanjutan (${preview.fileName}). ${skippedCompletedValid} hasil valid dilewati; siap melanjutkan dari responden ${cursor.nextPendingRespondentId || 'berikutnya'}.`
+    : null;
+
+  const nextSnapshot: PersistedWorkspaceSnapshot = {
+    ...preCursorSnapshot,
     checkpoint: {
       datasetFingerprint: preview.datasetId,
       updatedAt: nowIso,
-      batchState: queuedForCalculation > 0 ? 'PAUSED' : 'COMPLETED',
-      pauseReason:
-        queuedForCalculation > 0
-          ? `Diimpor dari Paket Lanjutan (${preview.fileName}). ${skippedCompletedValid} hasil valid dilewati; siap melanjutkan yang belum selesai.`
-          : null,
+      batchState: hasQueuedWork ? 'PAUSED' : 'COMPLETED',
+      pauseReason: importPauseMsg,
       completedJobs: Object.values(finalJobs).filter((j) => j.status === 'COMPLETED').length,
       cacheHitJobs: Object.values(finalJobs).filter((j) => j.status === 'COMPLETED_FROM_CACHE').length,
       reviewJobs: Object.values(finalJobs).filter((j) => j.status === 'NEEDS_REVIEW').length,
@@ -2422,9 +2435,7 @@ export function applyPortableCheckpointImport(params: {
       failedJobs: Object.values(finalJobs).filter(
         (j) => j.status === 'FAILED_RETRYABLE' || j.status === 'FAILED_FINAL'
       ).length,
-      pendingJobs: Object.values(finalJobs).filter(
-        (j) => j.status === 'READY' || j.status === 'PAUSED' || j.status === 'PENDING'
-      ).length,
+      pendingJobs: pendingJobCount,
       physicalRequestsUsedInScope: 0,
       physicalPlacesRequestsUsed: 0,
       physicalRoutesRequestsUsed: 0,
@@ -2432,6 +2443,19 @@ export function applyPortableCheckpointImport(params: {
       providerProjectScopeId: `${activeSnapshot.settings.providerProjectScopeLabel}#v${activeSnapshot.settings.providerConnectionVersion}`,
       activeSlotId: activeSnapshot.settings.activeSlotId,
       activeSlotAlias: activeSnapshot.settings.providerProjectScopeLabel,
+      lastCompletedRespondentId: cursor.lastCompletedRespondentId,
+      lastCompletedRouteGroupId: cursor.lastCompletedRouteGroupId,
+      nextPendingRespondentId: cursor.nextPendingRespondentId,
+      nextPendingRouteGroupId: cursor.nextPendingRouteGroupId,
+      currentBatchIndex: 0,
+      totalBatches: Math.max(1, Math.ceil(pendingJobCount / 25)),
+      stopReasonCode: hasQueuedWork ? 'USER_PAUSED' : 'NONE',
+      stopReasonMessage: importPauseMsg,
+      canAutoContinue: hasQueuedWork,
+      requiredAction: hasQueuedWork
+        ? 'Pastikan slot API aktif teruji sehat lalu klik LANJUTKAN PERHITUNGAN.'
+        : 'Tidak ada tindakan yang diperlukan.',
+      queueCounts,
     },
     portableState: {
       datasetId: preview.datasetId,

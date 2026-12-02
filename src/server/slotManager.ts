@@ -68,6 +68,7 @@ export function classifyGoogleMapsHttpError(params: {
   httpStatus?: number;
   statusCode?: string;
   message?: string;
+  service?: 'PLACES_API_NEW' | 'ROUTES_API_V2' | 'ROUTE_MATRIX_V2';
 }): {
   category: ProviderErrorCategory;
   slotStatus: ApiSlotStatus;
@@ -78,6 +79,13 @@ export function classifyGoogleMapsHttpError(params: {
 } {
   const httpStatus = params.httpStatus;
   const raw = `${params.statusCode || ''} ${params.message || ''}`.toLowerCase();
+  const isPlacesService =
+    params.service === 'PLACES_API_NEW' || raw.includes('places api') || raw.includes('places.googleapis.com');
+  const isRoutesService =
+    params.service === 'ROUTES_API_V2' ||
+    params.service === 'ROUTE_MATRIX_V2' ||
+    raw.includes('routes api') ||
+    raw.includes('routes.googleapis.com');
 
   // 1. Billing disabled (MUST be distinguished from QUOTA_EXCEEDED!)
   if (
@@ -97,7 +105,7 @@ export function classifyGoogleMapsHttpError(params: {
     };
   }
 
-  // 2. API not enabled on project (MUST be distinguished from QUOTA_EXCEEDED!)
+  // 2. API not enabled on project (distinguishes Places API vs Routes API explicitly!)
   if (
     raw.includes('api has not been used') ||
     raw.includes('not been used in project') ||
@@ -106,6 +114,11 @@ export function classifyGoogleMapsHttpError(params: {
     raw.includes('accessnotconfigured') ||
     raw.includes('enable it by visiting')
   ) {
+    const apiName = isPlacesService && !isRoutesService
+      ? 'Places API (New)'
+      : isRoutesService && !isPlacesService
+        ? 'Routes API v2'
+        : 'Places API (New) atau Routes API v2';
     return {
       category: 'API_NOT_ENABLED',
       slotStatus: 'API_BELUM_AKTIF',
@@ -113,7 +126,7 @@ export function classifyGoogleMapsHttpError(params: {
       pauseQueueImmediately: true,
       allowFailoverRotation: true,
       userGuidance:
-        'Places API (New) atau Routes API belum diaktifkan pada Google Cloud Project ini. Aktifkan kedua API di Google Cloud Console lalu jalankan Uji Koneksi.',
+        `${apiName} belum diaktifkan pada Google Cloud Project ini. Aktifkan ${apiName} di Google Cloud Console lalu jalankan Uji Koneksi.`,
     };
   }
 
@@ -169,11 +182,11 @@ export function classifyGoogleMapsHttpError(params: {
     return {
       category: 'RATE_LIMITED',
       slotStatus: 'KUOTA_HABIS',
-      retryable: false,
-      pauseQueueImmediately: true,
+      retryable: true,
+      pauseQueueImmediately: false,
       allowFailoverRotation: false,
       userGuidance:
-        'Batas laju permintaan per detik (Rate Limit / QPS) tercapai. Antrean dijeda aman — kurangi Max Concurrency atau tunggu sejenak tanpa melakukan rotasi key.',
+        'Batas laju permintaan per detik (Rate Limit / QPS) tercapai. Sistem menerapkan backoff pada slot yang sama (tanpa rotasi key) atau menjeda antrean bila tetap penuh.',
     };
   }
 
@@ -198,17 +211,35 @@ export function classifyGoogleMapsHttpError(params: {
     };
   }
 
-  // 7. Temporary network / timeout error (safe limited backoff retry)
+  // 7a. Explicit Timeout errors (distinguished as NETWORK_TIMEOUT; preserves 503 Service unavailable timeout -> NETWORK_TEMPORARY_ERROR)
   if (
     httpStatus === 408 ||
-    httpStatus === 502 ||
-    httpStatus === 503 ||
     httpStatus === 504 ||
-    raw.includes('timeout') ||
+    raw.includes('timeouterror') ||
+    raw.includes('aborterror') ||
+    raw.includes('timed out') ||
     raw.includes('deadline_exceeded') ||
+    (raw.includes('timeout') && httpStatus !== 503)
+  ) {
+    return {
+      category: 'NETWORK_TIMEOUT',
+      slotStatus: 'KONEKSI_GAGAL',
+      retryable: true,
+      pauseQueueImmediately: false,
+      allowFailoverRotation: false,
+      userGuidance:
+        'Permintaan ke Google Maps Platform melebihi batas waktu (Network Timeout). Pekerjaan dapat dicoba ulang terbatas atau dilanjutkan otomatis dari checkpoint terakhir.',
+    };
+  }
+
+  // 7b. Temporary network error
+  if (
+    (httpStatus === 503 && raw.includes('timeout')) ||
+    raw.includes('timeout') ||
     raw.includes('network') ||
     raw.includes('econnreset') ||
     raw.includes('enotfound') ||
+    raw.includes('econnrefused') ||
     raw.includes('fetch failed')
   ) {
     return {
@@ -219,6 +250,26 @@ export function classifyGoogleMapsHttpError(params: {
       allowFailoverRotation: false,
       userGuidance:
         'Gangguan jaringan sementara saat menghubungi Google Maps Platform. Pekerjaan akan dicoba ulang secara terbatas atau dapat dilanjutkan dari checkpoint.',
+    };
+  }
+
+  // 7c. Temporary upstream server error (HTTP 500/502/503)
+  if (
+    httpStatus === 500 ||
+    httpStatus === 502 ||
+    httpStatus === 503 ||
+    raw.includes('internal') ||
+    raw.includes('unavailable') ||
+    raw.includes('backend_error')
+  ) {
+    return {
+      category: 'INTERNAL_PROVIDER_ERROR',
+      slotStatus: 'KONEKSI_GAGAL',
+      retryable: true,
+      pauseQueueImmediately: false,
+      allowFailoverRotation: false,
+      userGuidance:
+        'Server Google Maps Platform mengalami gangguan sementara (5xx). Permintaan dicoba ulang terbatas dan progres aman di checkpoint.',
     };
   }
 
@@ -242,7 +293,7 @@ export function classifyGoogleMapsHttpError(params: {
       retryable: false,
       pauseQueueImmediately: false,
       allowFailoverRotation: false,
-      userGuidance: 'Parameter permintaan tidak valid; tidak dicoba ulang otomatis.',
+      userGuidance: 'Parameter permintaan tidak valid (origin/destination/moda); hanya grup ini yang ditandai tanpa menghentikan antrean lain.',
     };
   }
 
@@ -272,6 +323,15 @@ export interface SlotManagerOptions {
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
   secretStore?: SecretStoreProvider;
+  upstreamTimeoutMs?: number;
+}
+
+export function createUpstreamTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return undefined;
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
 }
 
 /**
@@ -289,6 +349,7 @@ export class BackendSlotManager {
   private readonly envSource: Record<string, string | undefined>;
   private readonly fetchImpl: typeof fetch;
   private readonly secretStore: SecretStoreProvider;
+  private readonly upstreamTimeoutMs: number;
   private readonly slots = new Map<ApiSlotId, InternalSlotState>();
   private readonly secretManagerKeys = new Map<ApiSlotId, string>();
   private visibleSlotIds: ApiSlotId[] = ['SLOT_01'];
@@ -302,6 +363,7 @@ export class BackendSlotManager {
     this.envSource = options.env ?? process.env;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.secretStore = options.secretStore ?? new GoogleSecretManagerStore({env: this.envSource});
+    this.upstreamTimeoutMs = options.upstreamTimeoutMs ?? 20000;
     this.secretManagerHealth = {
       configured: Boolean(
         (this.envSource.GCP_SECRET_MANAGER_PROJECT_ID || '').trim() ||
@@ -1085,11 +1147,79 @@ export class BackendSlotManager {
     return [...this.physicalLogs];
   }
 
+  public getUpstreamTimeoutMs(): number {
+    return this.upstreamTimeoutMs;
+  }
+
+  public getFetchImpl(): typeof fetch {
+    return this.fetchImpl;
+  }
+
   public recordSlotError(slotId: ApiSlotId, category: ProviderErrorCategory, message: string): void {
     const slot = this.slots.get(slotId);
     if (!slot) return;
     slot.lastErrorCategory = category;
     slot.lastErrorMessage = scrubServerSecretText(message);
+  }
+
+  /**
+   * Synchronizes Places / Routes probe status from real live traffic so a slot that
+   * actually served HTTP 200 traffic never remains misleadingly stuck at UNTESTED,
+   * and service-specific errors immediately surface on the exact probe.
+   */
+  public recordLiveServiceOutcome(params: {
+    slotId: ApiSlotId;
+    service: 'PLACES_API_NEW' | 'ROUTES_API_V2';
+    ok: boolean;
+    latencyMs: number;
+    errorCategory?: ProviderErrorCategory | null;
+    message?: string;
+  }): void {
+    const slot = this.slots.get(params.slotId);
+    if (!slot) return;
+    const now = new Date().toISOString();
+    slot.lastTestedAt = now;
+
+    const targetKey = params.service === 'PLACES_API_NEW' ? 'placesProbe' : 'routesProbe';
+    if (params.ok) {
+      slot[targetKey] = {
+        service: params.service,
+        state: 'OK',
+        errorCode: null,
+        message: `${params.service === 'PLACES_API_NEW' ? 'Places API (New)' : 'Routes API v2'} aktif dan merespons (${params.latencyMs} ms).`,
+        latencyMs: params.latencyMs,
+        testedAt: now,
+      };
+      // Clear stale error if the failing service has now recovered
+      const otherProbe = params.service === 'PLACES_API_NEW' ? slot.routesProbe : slot.placesProbe;
+      if (otherProbe.state === 'OK' || otherProbe.state === 'UNTESTED') {
+        slot.lastErrorCategory = null;
+        slot.lastErrorMessage = null;
+      }
+      return;
+    }
+
+    const errCode = params.errorCategory || 'UNKNOWN_PROVIDER_ERROR';
+    const probeState =
+      errCode === 'API_NOT_ENABLED'
+        ? 'NOT_ENABLED'
+        : errCode === 'BILLING_DISABLED' || errCode === 'BILLING'
+          ? 'BILLING_DISABLED'
+          : errCode === 'QUOTA_EXCEEDED' || errCode === 'QUOTA' || errCode === 'RATE_LIMITED' || errCode === 'RATE_LIMIT'
+            ? 'QUOTA_EXCEEDED'
+            : 'FAILED';
+
+    // Do not downgrade probe state for per-route input errors (ROUTE_NOT_FOUND / INVALID_REQUEST)
+    if (errCode !== 'ROUTE_NOT_FOUND' && errCode !== 'NO_ROUTE' && errCode !== 'INVALID_REQUEST') {
+      slot[targetKey] = {
+        service: params.service,
+        state: probeState,
+        errorCode: errCode,
+        message: scrubServerSecretText(params.message || errCode),
+        latencyMs: params.latencyMs,
+        testedAt: now,
+      };
+    }
   }
 
   /**
@@ -1142,6 +1272,7 @@ export class BackendSlotManager {
           regionCode: 'ID',
           maxResultCount: 1,
         }),
+        signal: createUpstreamTimeoutSignal(this.upstreamTimeoutMs),
       });
       const latency = Date.now() - pStart;
       const data = (await resp.json().catch(() => ({}))) as {
@@ -1154,6 +1285,7 @@ export class BackendSlotManager {
           httpStatus: resp.status,
           statusCode: data.error?.status,
           message: data.error?.message,
+          service: 'PLACES_API_NEW',
         });
         slot.placesProbe = {
           service: 'PLACES_API_NEW',
@@ -1216,8 +1348,10 @@ export class BackendSlotManager {
       }
     } catch (err) {
       const latency = Date.now() - pStart;
+      const errMsg = err instanceof Error ? `${err.name}: ${err.message}` : 'Network error';
       const cls = classifyGoogleMapsHttpError({
-        message: err instanceof Error ? err.message : 'Network error',
+        message: errMsg,
+        service: 'PLACES_API_NEW',
       });
       slot.placesProbe = {
         service: 'PLACES_API_NEW',
@@ -1245,6 +1379,7 @@ export class BackendSlotManager {
           travelMode: 'WALK',
           units: 'METRIC',
         }),
+        signal: createUpstreamTimeoutSignal(this.upstreamTimeoutMs),
       });
       const latency = Date.now() - rStart;
       const data = (await resp.json().catch(() => ({}))) as {
@@ -1257,6 +1392,7 @@ export class BackendSlotManager {
           httpStatus: resp.status,
           statusCode: data.error?.status,
           message: data.error?.message,
+          service: 'ROUTES_API_V2',
         });
         slot.routesProbe = {
           service: 'ROUTES_API_V2',
@@ -1319,8 +1455,10 @@ export class BackendSlotManager {
       }
     } catch (err) {
       const latency = Date.now() - rStart;
+      const errMsg = err instanceof Error ? `${err.name}: ${err.message}` : 'Network error';
       const cls = classifyGoogleMapsHttpError({
-        message: err instanceof Error ? err.message : 'Network error',
+        message: errMsg,
+        service: 'ROUTES_API_V2',
       });
       slot.routesProbe = {
         service: 'ROUTES_API_V2',

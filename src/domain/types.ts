@@ -302,6 +302,25 @@ export type ModeSegmentRole =
   | 'EGRESS_MODE'
   | 'UNVERIFIED_ROLE';
 
+export type ModeGranularRole =
+  | 'PRIVATE_FEEDER'
+  | 'PUBLIC_TRANSPORT_FEEDER'
+  | 'PUBLIC_TRANSPORT_TRUNK'
+  | 'PUBLIC_TRANSPORT_TRANSFER'
+  | 'PRIVATE_EGRESS'
+  | 'SINGLE_MAIN_MODE'
+  | 'UNVERIFIED_ROLE';
+
+export type RespondentQueueStatus =
+  | 'CLASSIFIED_READY'
+  | 'QUEUED'
+  | 'PROCESSING'
+  | 'COMPLETED_VALID'
+  | 'REVIEW_REQUIRED'
+  | 'FAILED_RETRYABLE'
+  | 'FAILED_FINAL'
+  | 'SKIPPED_INVALID_ORIGIN';
+
 export type MainModeCategory =
   | 'ANGKUTAN_UMUM_MASSAL'
   | 'ANGKUTAN_UMUM_LOKAL'
@@ -337,6 +356,7 @@ export interface ModeSegmentPlan {
   canonicalLabel: string;
   serviceCategory: string;
   segmentRole: ModeSegmentRole;
+  granularRole?: ModeGranularRole;
   serviceId: string | null;
   providerTravelMode: ProviderTravelMode | null;
   isTransit: boolean;
@@ -360,6 +380,15 @@ export interface RespondentModePlan {
   travel_pattern: TravelPattern;
   mode_classification_confidence: ConfidenceLevel;
   classification_reason: string;
+  /** Granular 5-role separation & preserved public transport chain (Phase 2) */
+  isMultimodalPublicTransport?: boolean;
+  mainModeGroupLabel?: string | null;
+  public_transport_chain?: string[];
+  private_feeder_mode?: string | null;
+  public_transport_feeder_mode?: string | null;
+  public_transport_trunk_mode?: string | null;
+  public_transport_transfer_mode?: string | null;
+  private_egress_mode?: string | null;
   /** Canonical IDs derived from role classification (never assumes segments[0] is main mode) */
   primaryMainModeId: CanonicalModeId;
   mainModeIds: CanonicalModeId[];
@@ -506,6 +535,7 @@ export interface RouteSegmentResult {
   rawModeText: string;
   canonicalModeId: CanonicalModeId;
   segmentRole?: ModeSegmentRole;
+  granularRole?: ModeGranularRole;
   serviceCategory?: string | null;
   serviceId: string | null;
   serviceNameObserved: string | null;
@@ -777,6 +807,14 @@ export interface AuditEventRecord {
   message: string; // Strictly scrubbed of API keys & PII
 }
 
+export type CheckpointStopReasonCode =
+  | ProviderErrorCategory
+  | 'USER_PAUSED'
+  | 'USER_CANCELLED'
+  | 'INTERRUPTED_REFRESH'
+  | 'STORAGE_ERROR'
+  | 'NONE';
+
 export interface WorkspaceCheckpoint {
   datasetFingerprint: string;
   updatedAt: string;
@@ -798,6 +836,18 @@ export interface WorkspaceCheckpoint {
   providerProjectScopeId: string;
   activeSlotId?: ApiSlotId;
   activeSlotAlias?: string;
+  /** Respondent-level checkpoint & stop-reason diagnostics */
+  lastCompletedRespondentId?: string | null;
+  lastCompletedRouteGroupId?: string | null;
+  nextPendingRespondentId?: string | null;
+  nextPendingRouteGroupId?: string | null;
+  currentBatchIndex?: number;
+  totalBatches?: number;
+  stopReasonCode?: CheckpointStopReasonCode | null;
+  stopReasonMessage?: string | null;
+  canAutoContinue?: boolean;
+  requiredAction?: string | null;
+  queueCounts?: Record<RespondentQueueStatus, number>;
 }
 
 export interface NonSecretAppSettings {
