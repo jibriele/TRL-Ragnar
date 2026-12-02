@@ -207,7 +207,7 @@ export function UploadStage({
               onClick={onLoadSampleData}
               className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50"
             >
-              Muat Data Contoh (15 Responden)
+              Muat Data Contoh (16 Responden)
             </button>
             {onLoadTrisaktiDataset && (
               <button

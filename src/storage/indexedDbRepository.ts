@@ -10,6 +10,10 @@ import type {
 } from '../domain/types';
 import {DEFAULT_TRISAKTI_DESTINATION} from '../provider/googleMapsGateway';
 import {DEFAULT_DEPARTURE_PROFILES, DEFAULT_ROUTE_OBJECTIVE_POLICY} from '../routing/routePolicy';
+import {
+  getServiceCategoryForMode,
+  hydrateModePlanIfLegacy,
+} from '../intelligence/modeParser';
 
 export const WORKSPACE_SCHEMA_VERSION = 3;
 const IDB_NAME = 'trisakti_route_lab_fresh_v3';
@@ -53,6 +57,74 @@ export function createEmptyWorkspaceSnapshot(
     slotSwitchLogs: [],
     legacyImportReports: [],
     settings: settings ?? createDefaultSettings(),
+  };
+}
+
+/**
+ * Seamlessly upgrades legacy persisted snapshots (from IndexedDB before the
+ * Access/Main/Transfer/Egress classification upgrade) while keeping all saved
+ * route distances, jobs, caches, and checkpoints intact.
+ */
+export function migrateWorkspaceSnapshot(
+  snapshot: PersistedWorkspaceSnapshot
+): PersistedWorkspaceSnapshot {
+  const rows = Array.isArray(snapshot.rows)
+    ? snapshot.rows.map((row) => {
+        const hydrated = hydrateModePlanIfLegacy(row.modePlan);
+        return hydrated === row.modePlan ? row : {...row, modePlan: hydrated};
+      })
+    : [];
+
+  const routeGroups = Array.isArray(snapshot.routeGroups)
+    ? snapshot.routeGroups.map((group) => {
+        const hydrated = hydrateModePlanIfLegacy(group.modePlan);
+        return hydrated === group.modePlan ? group : {...group, modePlan: hydrated};
+      })
+    : [];
+
+  const groupByFp = new Map(routeGroups.map((g) => [g.routeFingerprint, g]));
+  const results: Record<string, RouteGroupResult> = {};
+  for (const [fp, res] of Object.entries(snapshot.results || {})) {
+    if (!res || !Array.isArray(res.segments)) {
+      results[fp] = res;
+      continue;
+    }
+    const planSegments = groupByFp.get(fp)?.modePlan.segments || [];
+    const needsSegHydration = res.segments.some(
+      (s) => !s.segmentRole || !s.serviceCategory
+    );
+    if (!needsSegHydration) {
+      results[fp] = res;
+    } else {
+      results[fp] = {
+        ...res,
+        segments: res.segments.map((seg) => {
+          const matched = planSegments.find((ps) => ps.segmentIndex === seg.segmentIndex);
+          return {
+            ...seg,
+            segmentRole: seg.segmentRole ?? matched?.segmentRole ?? 'MAIN_MODE',
+            serviceCategory:
+              seg.serviceCategory ??
+              matched?.serviceCategory ??
+              getServiceCategoryForMode(seg.canonicalModeId),
+          };
+        }),
+      };
+    }
+  }
+
+  return {
+    ...createEmptyWorkspaceSnapshot(),
+    ...snapshot,
+    rows,
+    routeGroups,
+    results,
+    physicalApiLogs: Array.isArray(snapshot.physicalApiLogs) ? snapshot.physicalApiLogs : [],
+    slotSwitchLogs: Array.isArray(snapshot.slotSwitchLogs) ? snapshot.slotSwitchLogs : [],
+    settings: {
+      ...createDefaultSettings(),
+      ...(snapshot.settings || {}),
+    },
   };
 }
 
@@ -123,7 +195,7 @@ export class InMemoryWorkspaceRepository implements WorkspaceRepository {
   }
 
   async loadWorkspaceSnapshot(): Promise<PersistedWorkspaceSnapshot> {
-    return structuredClone(this.snapshot);
+    return migrateWorkspaceSnapshot(structuredClone(this.snapshot));
   }
 
   async saveWorkspaceSnapshot(snapshot: PersistedWorkspaceSnapshot): Promise<SaveResult> {
@@ -220,16 +292,7 @@ export class IndexedDbWorkspaceRepository implements WorkspaceRepository {
         req.onsuccess = () => {
           const val = req.result as PersistedWorkspaceSnapshot | undefined;
           if (val && val.schemaVersion === WORKSPACE_SCHEMA_VERSION) {
-            resolve({
-              ...createEmptyWorkspaceSnapshot(),
-              ...val,
-              physicalApiLogs: Array.isArray(val.physicalApiLogs) ? val.physicalApiLogs : [],
-              slotSwitchLogs: Array.isArray(val.slotSwitchLogs) ? val.slotSwitchLogs : [],
-              settings: {
-                ...createDefaultSettings(),
-                ...(val.settings || {}),
-              },
-            });
+            resolve(migrateWorkspaceSnapshot(val));
           } else {
             resolve(createEmptyWorkspaceSnapshot());
           }

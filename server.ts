@@ -4,6 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
   BackendSlotManager,
+  SecretManagerUnavailableError,
   classifyGoogleMapsHttpError,
   scrubServerSecretText,
 } from './src/server/slotManager';
@@ -12,7 +13,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const NODE_ENV = process.env.NODE_ENV || 'development';
 
 const ALLOWED_TRAVEL_MODES = new Set(['DRIVE', 'TWO_WHEELER', 'TRANSIT', 'WALK', 'BICYCLE']);
 const ALLOWED_MATRIX_MODES = new Set(['DRIVE', 'TWO_WHEELER', 'WALK']);
@@ -47,7 +47,13 @@ function buildApiWaypoint(input: {placeId?: string; lat?: number; lng?: number})
   return null;
 }
 
-export async function createApp(slotManager = new BackendSlotManager()): Promise<express.Express> {
+export async function createApp(
+  slotManager = new BackendSlotManager(),
+  options: {skipVite?: boolean} = {}
+): Promise<express.Express> {
+  // Hydrate persisted API keys & slot metadata from Google Secret Manager on server startup/restart
+  await slotManager.initialize();
+
   const app = express();
   app.use(express.json({limit: '1mb'}));
 
@@ -89,8 +95,96 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
     res.json(slotManager.getSummary());
   });
 
+  // Check & refresh Google Secret Manager readiness status
+  app.get('/api/slots/secret-manager-status', async (_req: Request, res: Response) => {
+    try {
+      const secretManager = await slotManager.refreshSecretManagerStatus();
+      res.json({secretManager, summary: slotManager.getSummary()});
+    } catch (err) {
+      res.status(500).json({
+        error: {
+          code: 'SECRET_MANAGER_ERROR',
+          message: scrubServerSecretText(
+            err instanceof Error ? err.message : 'Gagal memeriksa status Google Secret Manager.'
+          ),
+        },
+      });
+    }
+  });
+
+  // Add/reveal next available slot (strictly max 10)
+  app.post('/api/slots/add', async (_req: Request, res: Response) => {
+    try {
+      const addedSlotId = await slotManager.addNextVisibleSlot();
+      res.json({slotId: addedSlotId, summary: slotManager.getSummary()});
+    } catch (err) {
+      res.status(400).json({
+        error: {
+          code: 'MAX_SLOTS_REACHED',
+          message: scrubServerSecretText(
+            err instanceof Error ? err.message : 'Maksimal 10 slot telah tercapai.'
+          ),
+        },
+      });
+    }
+  });
+
+  // Update safe failover policy (NEVER allows rotation for quota/billing errors)
+  app.put('/api/slots/failover-policy', async (req: Request, res: Response) => {
+    const enabled = Boolean(req.body?.safeFailoverEnabled);
+    await slotManager.setSafeFailoverEnabled(enabled);
+    res.json({summary: slotManager.getSummary()});
+  });
+
+  // Save API Key directly into Google Secret Manager (STRICT: rejects with 503 if unconfigured; NEVER returns raw key!)
+  app.post('/api/slots/:slotId/key', async (req: Request, res: Response) => {
+    const {slotId} = req.params;
+    if (!slotManager.isValidSlotId(slotId)) {
+      res.status(400).json({
+        error: {code: 'INVALID_REQUEST', message: 'Slot ID tidak valid (harus SLOT_01 s.d. SLOT_10).'},
+      });
+      return;
+    }
+
+    const rawApiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey : '';
+    try {
+      const saved = await slotManager.saveSlotApiKey(slotId, {
+        apiKey: rawApiKey,
+        alias: typeof req.body?.alias === 'string' ? req.body.alias : undefined,
+        projectLabel: typeof req.body?.projectLabel === 'string' ? req.body.projectLabel : undefined,
+        priority: typeof req.body?.priority === 'number' ? req.body.priority : undefined,
+      });
+      res.json({
+        ok: true,
+        slot: saved,
+        summary: slotManager.getSummary(),
+        message: `API Key untuk ${slotId} (${saved.alias}) berhasil disimpan aman ke Google Secret Manager (${saved.maskedKeyHint}).`,
+      });
+    } catch (err) {
+      if (err instanceof SecretManagerUnavailableError) {
+        res.status(503).json({
+          error: {
+            code: 'SECRET_MANAGER_NOT_CONFIGURED',
+            message: err.message,
+            secretManager: err.health,
+          },
+          summary: slotManager.getSummary(),
+        });
+        return;
+      }
+      res.status(400).json({
+        error: {
+          code: 'INVALID_REQUEST',
+          message: scrubServerSecretText(
+            err instanceof Error ? err.message : 'Gagal menyimpan API Key ke Google Secret Manager.'
+          ),
+        },
+      });
+    }
+  });
+
   // Update slot non-secret metadata (alias, projectLabel, priority)
-  app.put('/api/slots/:slotId', (req: Request, res: Response) => {
+  app.put('/api/slots/:slotId', async (req: Request, res: Response) => {
     const {slotId} = req.params;
     if (!slotManager.isValidSlotId(slotId)) {
       res.status(400).json({
@@ -105,6 +199,7 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
         projectLabel: typeof req.body?.projectLabel === 'string' ? req.body.projectLabel : undefined,
         priority: typeof req.body?.priority === 'number' ? req.body.priority : undefined,
       });
+      await slotManager.persistRegistryMetadataIfReady();
       res.json({slot: updated, summary: slotManager.getSummary()});
     } catch (err) {
       res.status(400).json({
@@ -117,7 +212,7 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
   });
 
   // Activate a slot as primary connection (preserves all client caches & checkpoints)
-  app.post('/api/slots/:slotId/activate', (req: Request, res: Response) => {
+  app.post('/api/slots/:slotId/activate', async (req: Request, res: Response) => {
     const {slotId} = req.params;
     if (!slotManager.isValidSlotId(slotId)) {
       res.status(400).json({
@@ -131,6 +226,7 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
       preservedCompletedCount:
         typeof req.body?.preservedCompletedCount === 'number' ? req.body.preservedCompletedCount : 0,
     });
+    await slotManager.persistRegistryMetadataIfReady();
     res.json({
       activeSlot: result.activeSlot,
       auditRecord: result.auditRecord,
@@ -160,8 +256,8 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
     }
   });
 
-  // Reset slot metadata & status (with UI confirmation)
-  app.delete('/api/slots/:slotId', (req: Request, res: Response) => {
+  // Delete stored API key from Google Secret Manager & reset slot metadata (never touches route results)
+  app.delete('/api/slots/:slotId', async (req: Request, res: Response) => {
     const {slotId} = req.params;
     if (!slotManager.isValidSlotId(slotId)) {
       res.status(400).json({
@@ -169,8 +265,30 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
       });
       return;
     }
-    const reset = slotManager.resetSlot(slotId);
-    res.json({slot: reset, summary: slotManager.getSummary()});
+    try {
+      const reset = await slotManager.deleteSlotAndSecret(slotId);
+      res.json({slot: reset, summary: slotManager.getSummary()});
+    } catch (err) {
+      if (err instanceof SecretManagerUnavailableError) {
+        res.status(503).json({
+          error: {
+            code: 'SECRET_MANAGER_NOT_CONFIGURED',
+            message: err.message,
+            secretManager: err.health,
+          },
+          summary: slotManager.getSummary(),
+        });
+        return;
+      }
+      res.status(500).json({
+        error: {
+          code: 'DELETE_SLOT_FAILED',
+          message: scrubServerSecretText(
+            err instanceof Error ? err.message : 'Gagal menghapus secret dari Google Secret Manager.'
+          ),
+        },
+      });
+    }
   });
 
   // Physical backend request ledger (for honest LOG_API Excel export — zero secrets)
@@ -246,6 +364,9 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
         if (cls.pauseQueueImmediately) {
           slotManager.recordSlotError(slotId, cls.category, data.error?.message || cls.userGuidance);
         }
+        const failover = cls.allowFailoverRotation
+          ? await slotManager.trySafeFailoverOnError(slotId, cls.category)
+          : {switched: false, newSlotId: null, reason: ''};
         const logRec = slotManager.recordPhysicalLog({
           routeGroupId,
           segmentId: null,
@@ -261,7 +382,9 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
           providerErrorCode: cls.category,
           actuallySentToGoogle: true,
           physicalRequestCount: 1,
-          note: cls.userGuidance,
+          note: failover.switched
+            ? `${cls.userGuidance} Failover aman dialihkan ke ${failover.newSlotId}.`
+            : cls.userGuidance,
         });
         res.status(upstream.status).json({
           error: {
@@ -269,6 +392,7 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
             message: scrubServerSecretText(data.error?.message || cls.userGuidance),
             guidance: cls.userGuidance,
             correlationId: logRec.correlationId,
+            failoverSwitchedToSlotId: failover.switched ? failover.newSlotId : null,
           },
         });
         return;
@@ -427,6 +551,9 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
         if (cls.pauseQueueImmediately) {
           slotManager.recordSlotError(slotId, cls.category, data.error?.message || cls.userGuidance);
         }
+        const failover = cls.allowFailoverRotation
+          ? await slotManager.trySafeFailoverOnError(slotId, cls.category)
+          : {switched: false, newSlotId: null, reason: ''};
         const logRec = slotManager.recordPhysicalLog({
           routeGroupId,
           segmentId,
@@ -442,7 +569,9 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
           providerErrorCode: cls.category,
           actuallySentToGoogle: true,
           physicalRequestCount: 1,
-          note: cls.userGuidance,
+          note: failover.switched
+            ? `${cls.userGuidance} Failover aman dialihkan ke ${failover.newSlotId}.`
+            : cls.userGuidance,
         });
         res.status(upstream.status).json({
           error: {
@@ -450,6 +579,7 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
             message: scrubServerSecretText(data.error?.message || cls.userGuidance),
             guidance: cls.userGuidance,
             correlationId: logRec.correlationId,
+            failoverSwitchedToSlotId: failover.switched ? failover.newSlotId : null,
           },
         });
         return;
@@ -639,14 +769,15 @@ export async function createApp(slotManager = new BackendSlotManager()): Promise
     }
   });
 
-  if (NODE_ENV !== 'production') {
+  const isProduction = (process.env.NODE_ENV || 'development') === 'production';
+  if (!options.skipVite && !isProduction) {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       server: {middlewareMode: true},
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!options.skipVite) {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req: Request, res: Response) => {

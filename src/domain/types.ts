@@ -44,6 +44,30 @@ export type ApiSlotStatus =
   | 'KUOTA_HABIS'
   | 'PERLU_PEMERIKSAAN';
 
+export type ApiConnectionStatus =
+  | 'CONNECTED'
+  | 'INVALID KEY'
+  | 'API NOT ENABLED'
+  | 'BILLING ERROR'
+  | 'QUOTA EXCEEDED'
+  | 'CONNECTION ERROR'
+  | 'SAVED'
+  | 'EMPTY';
+
+export type ApiSlotKeySource = 'SECRET_MANAGER' | 'ENV_VAR' | 'NONE';
+
+export interface SecretManagerHealthView {
+  configured: boolean;
+  ready: boolean;
+  providerName: string;
+  projectId: string | null;
+  secretPrefix: string;
+  authMode: 'SERVICE_ACCOUNT_JSON' | 'ADC_METADATA' | 'UNCONFIGURED' | 'CUSTOM_TEST_STORE';
+  message: string;
+  setupSteps: string[];
+  checkedAt: string;
+}
+
 export type ApiServiceProbeState = 'UNTESTED' | 'OK' | 'FAILED' | 'NOT_ENABLED' | 'BILLING_DISABLED' | 'QUOTA_EXCEEDED';
 
 export interface ApiServiceProbeResult {
@@ -62,11 +86,15 @@ export interface ApiSlotPublicView {
   projectLabel: string;
   envVarName: string;
   fallbackEnvVarName: string | null;
+  secretNameHint: string; // Non-secret Secret Manager resource ID hint
   priority: number; // 1..10
   isConfigured: boolean;
   isActive: boolean;
+  keySource: ApiSlotKeySource;
   maskedKeyHint: string | null; // Strictly `••••••••ABCD` — NEVER full key!
   status: ApiSlotStatus;
+  connectionStatus: ApiConnectionStatus;
+  updatedAt: string | null;
   lastTestedAt: string | null;
   placesProbe: ApiServiceProbeResult;
   routesProbe: ApiServiceProbeResult;
@@ -117,6 +145,14 @@ export interface ApiSlotsSummaryResponse {
   filledCount: number;
   activeReadyCount: number;
   standbyCount: number;
+  visibleSlotIds: ApiSlotId[];
+  secretManager: SecretManagerHealthView;
+  failoverPolicy: {
+    safeFailoverEnabled: boolean;
+    forbidRotationForQuotaOrBilling: true;
+    nextEligibleStandbySlotId: ApiSlotId | null;
+    policyNote: string;
+  };
   sameProjectConflictLabels: string[];
   slots: ApiSlotPublicView[];
   switchAuditLog: SlotSwitchAuditRecord[];
@@ -259,6 +295,24 @@ export type ModeDecisionCategory = 'EXPLICIT' | 'INFERRED' | 'AMBIGUOUS' | 'UNRE
 
 export type ConfidenceLevel = 'HIGH' | 'MEDIUM' | 'LOW';
 
+export type ModeSegmentRole =
+  | 'ACCESS_FEEDER'
+  | 'MAIN_MODE'
+  | 'TRANSFER_MODE'
+  | 'EGRESS_MODE'
+  | 'UNVERIFIED_ROLE';
+
+export type MainModeCategory =
+  | 'ANGKUTAN_UMUM_MASSAL'
+  | 'ANGKUTAN_UMUM_LOKAL'
+  | 'KENDARAAN_PRIBADI'
+  | 'RIDE_HAILING_TAKSI'
+  | 'NON_MOTORIS'
+  | 'AMBIGU_PERLU_REVIEW'
+  | 'TIDAK_DIKETAHUI';
+
+export type TravelPattern = 'TUNGGAL' | 'MULTIMODA' | 'PERLU_REVIEW';
+
 export interface TransitServiceDefinition {
   serviceId: string;
   canonicalModeId: CanonicalModeId;
@@ -281,6 +335,8 @@ export interface ModeSegmentPlan {
   rawSegmentText: string;
   canonicalModeId: CanonicalModeId;
   canonicalLabel: string;
+  serviceCategory: string;
+  segmentRole: ModeSegmentRole;
   serviceId: string | null;
   providerTravelMode: ProviderTravelMode | null;
   isTransit: boolean;
@@ -293,6 +349,23 @@ export interface ModeSegmentPlan {
 export interface RespondentModePlan {
   modeRaw: string;
   modeSourceSummary: string;
+  /** 10 explicit mode classification fields (Access/Main/Transfer/Egress separation) */
+  raw_mode_response: string;
+  normalized_mode_chain: string[];
+  access_mode: string | null;
+  main_mode: string | null;
+  transfer_mode: string | null;
+  egress_mode: string | null;
+  main_mode_category: MainModeCategory;
+  travel_pattern: TravelPattern;
+  mode_classification_confidence: ConfidenceLevel;
+  classification_reason: string;
+  /** Canonical IDs derived from role classification (never assumes segments[0] is main mode) */
+  primaryMainModeId: CanonicalModeId;
+  mainModeIds: CanonicalModeId[];
+  accessModeId: CanonicalModeId | null;
+  transferModeIds: CanonicalModeId[];
+  egressModeId: CanonicalModeId | null;
   decisionCategory: ModeDecisionCategory;
   confidence: ConfidenceLevel;
   reason: string;
@@ -432,6 +505,8 @@ export interface RouteSegmentResult {
   segmentIndex: number;
   rawModeText: string;
   canonicalModeId: CanonicalModeId;
+  segmentRole?: ModeSegmentRole;
+  serviceCategory?: string | null;
   serviceId: string | null;
   serviceNameObserved: string | null;
   agencyNameObserved: string | null;
@@ -453,6 +528,8 @@ export interface RouteSegmentResult {
   transferVerificationStatus: 'VERIFIED_TRANSFER' | 'TRANSFER_BELUM_TERVERIFIKASI' | 'NOT_APPLICABLE';
   transferHubName: string | null;
   transferNote: string | null;
+  emissionFactorKgCo2ePerPkm?: number | null;
+  emissionKgCo2e?: number | null;
   status: 'COMPLETED' | 'INCOMPLETE' | 'FAILED';
   errorMessage: string | null;
 }

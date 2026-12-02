@@ -139,7 +139,8 @@ export function selectBestRouteCandidate(params: {
     };
   }
 
-  const primarySeg = modePlan.segments[0];
+  const primarySeg =
+    modePlan.segments.find((s) => s.segmentRole === 'MAIN_MODE') ?? modePlan.segments[0];
   const evaluated: EvaluatedCandidateRecord[] = [];
   const validCandidates: Array<{
     candidate: RouteCandidateInput;

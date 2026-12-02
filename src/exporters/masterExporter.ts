@@ -8,13 +8,20 @@ import type {
 } from '../domain/types';
 import {isOfficialValidStatus} from '../automation/jobScheduler';
 import {isPiiColumnName} from '../importers/masterImporter';
+import {
+  formatMainModeCategoryLabel,
+  formatSegmentRoleLabel,
+  getServiceCategoryForMode,
+  hydrateModePlanIfLegacy,
+} from '../intelligence/modeParser';
 import {scrubSensitiveText} from '../provider/googleMapsGateway';
 import {metersToKm2Decimals} from '../routing/distanceValidation';
 import {buildReviewAuditReport} from '../routing/reviewAuditEngine';
 import type {SeedRouteCacheStore} from '../storage/seedCacheService';
 
 /**
- * Exact 17 auditable output columns appended to MASTER_HASIL (MASTER COMMAND §14).
+ * Auditable output columns appended to MASTER_HASIL:
+ * preserves the 17 core columns plus the 10 explicit Access/Main/Transfer/Egress classification fields.
  */
 export const MASTER_OUTPUT_COLUMNS = [
   'ID_Rute_Grup',
@@ -34,6 +41,16 @@ export const MASTER_OUTPUT_COLUMNS = [
   'Sumber_Hasil',
   'Alasan_Keputusan',
   'Catatan_Validasi',
+  'Moda_Mentah_Responden',
+  'Rangkaian_Moda_Normalisasi',
+  'Moda_Pengumpan_Access',
+  'Moda_Utama_Hasil',
+  'Moda_Transfer',
+  'Moda_Egress',
+  'Kategori_Moda_Utama',
+  'Pola_Perjalanan',
+  'Confidence_Klasifikasi_Moda',
+  'Alasan_Klasifikasi_Moda',
 ] as const;
 
 export interface MappedRespondentOutput {
@@ -99,18 +116,21 @@ export function resolveRowExportOutput(params: {
     row.geoResolution.normalizedQuery ||
     '';
 
+  const modePlan = hydrateModePlanIfLegacy(row.modePlan);
+  const hydratedRow = modePlan === row.modePlan ? row : {...row, modePlan};
+
   const modaUsed =
-    row.modePlan.segments.length > 0
-      ? row.modePlan.segments.map((s) => s.canonicalLabel).join(' -> ')
-      : row.modePlan.modeRaw || '';
+    modePlan.segments.length > 0
+      ? modePlan.segments.map((s) => s.canonicalLabel).join(' -> ')
+      : modePlan.modeRaw || '';
 
   const validationNotes: string[] = [];
   if (row.geoResolution.proxyMethodNote) validationNotes.push(row.geoResolution.proxyMethodNote);
   if (row.geoResolution.homonymWarning) validationNotes.push(row.geoResolution.homonymWarning);
   if (row.geoResolution.blockReason) validationNotes.push(row.geoResolution.blockReason);
-  if (row.modePlan.pipePolicyNote) validationNotes.push(row.modePlan.pipePolicyNote);
-  if (row.modePlan.conflictNote) validationNotes.push(row.modePlan.conflictNote);
-  if (row.modePlan.returnColumnIgnored) {
+  if (modePlan.pipePolicyNote) validationNotes.push(modePlan.pipePolicyNote);
+  if (modePlan.conflictNote) validationNotes.push(modePlan.conflictNote);
+  if (modePlan.returnColumnIgnored) {
     validationNotes.push('Kolom moda pulang diabaikan sesuai aturan perjalanan berangkat (outbound).');
   }
   if (row.hasDuplicateId) {
@@ -133,10 +153,12 @@ export function resolveRowExportOutput(params: {
     result?.humanReason ||
     group?.ineligibleReason ||
     row.geoResolution.reviewReason ||
-    row.modePlan.reviewReason ||
+    modePlan.reviewReason ||
     (status === 'BELUM_DIPROSES'
       ? 'Belum dihitung (menunggu eksekusi batch).'
       : 'Menunggu review.');
+
+  const normalizedChainStr = (modePlan.normalized_mode_chain || []).join(' -> ');
 
   const outputFields: Record<(typeof MASTER_OUTPUT_COLUMNS)[number], string | number> = {
     ID_Rute_Grup: row.routeGroupId || '',
@@ -150,19 +172,29 @@ export function resolveRowExportOutput(params: {
     Status_Proksi_Asal: proxyStatusLabel,
     Titik_Asal_Terpakai: originUsed,
     Moda_Terpakai: modaUsed,
-    Kategori_Keputusan_Moda: row.modePlan.decisionCategory,
-    Confidence_Moda: row.modePlan.confidence,
+    Kategori_Keputusan_Moda: modePlan.decisionCategory,
+    Confidence_Moda: modePlan.confidence,
     Jumlah_Segmen:
       result && result.segments.length > 0
         ? result.segments.length
-        : row.modePlan.segments.length,
+        : modePlan.segments.length,
     Sumber_Hasil: result?.source || 'NONE',
     Alasan_Keputusan: scrubSensitiveText(reason),
     Catatan_Validasi: scrubSensitiveText(validationNotes.join(' | ')),
+    Moda_Mentah_Responden: scrubSensitiveText(modePlan.raw_mode_response || modePlan.modeRaw || ''),
+    Rangkaian_Moda_Normalisasi: scrubSensitiveText(normalizedChainStr),
+    Moda_Pengumpan_Access: scrubSensitiveText(modePlan.access_mode || ''),
+    Moda_Utama_Hasil: scrubSensitiveText(modePlan.main_mode || ''),
+    Moda_Transfer: scrubSensitiveText(modePlan.transfer_mode || ''),
+    Moda_Egress: scrubSensitiveText(modePlan.egress_mode || ''),
+    Kategori_Moda_Utama: formatMainModeCategoryLabel(modePlan.main_mode_category),
+    Pola_Perjalanan: modePlan.travel_pattern,
+    Confidence_Klasifikasi_Moda: modePlan.mode_classification_confidence,
+    Alasan_Klasifikasi_Moda: scrubSensitiveText(modePlan.classification_reason || ''),
   };
 
   return {
-    row,
+    row: hydratedRow,
     group,
     result,
     status,
@@ -327,7 +359,9 @@ export function buildMasterResultWorkbook(
 
   for (const item of mappedRows) {
     summaryCounts[item.status] = (summaryCounts[item.status] || 0) + 1;
-    const modeKey = String(item.outputFields.Moda_Terpakai || '(Kosong)');
+    const modeKey = String(
+      item.outputFields.Moda_Utama_Hasil || item.outputFields.Moda_Terpakai || '(Kosong)'
+    );
     modeDist.set(modeKey, (modeDist.get(modeKey) || 0) + 1);
 
     const origVals = originalHeaders.map((h) => item.row.rawCells[h] ?? '');
@@ -410,8 +444,15 @@ export function buildMasterResultWorkbook(
       'Origin_Lng',
       'Tujuan',
       'Moda_Mentah',
+      'Moda_Pengumpan_Access',
+      'Moda_Utama_Hasil',
+      'Moda_Transfer',
+      'Moda_Egress',
+      'Kategori_Moda_Utama',
+      'Pola_Perjalanan',
       'Moda_Terpakai',
       'Kategori_Moda',
+      'Alasan_Klasifikasi_Moda',
       'Status_Perhitungan',
       'Presisi_Asal',
       'Sumber_Hasil',
@@ -441,6 +482,7 @@ export function buildMasterResultWorkbook(
       : '';
     const detour = res?.distanceValidation?.detourRatio ?? '';
 
+    const groupModePlan = hydrateModePlanIfLegacy(group.modePlan);
     detailRuteAoa.push([
       group.routeGroupId,
       group.respondentCount,
@@ -451,9 +493,16 @@ export function buildMasterResultWorkbook(
       res?.resolvedOrigin?.lat ?? '',
       res?.resolvedOrigin?.lng ?? '',
       snapshot.settings.destination.displayName,
-      group.modePlan.modeRaw,
-      group.modePlan.segments.map((s) => s.canonicalLabel).join(' -> ') || group.modePlan.modeRaw,
-      group.modePlan.decisionCategory,
+      groupModePlan.raw_mode_response || groupModePlan.modeRaw,
+      groupModePlan.access_mode || '',
+      groupModePlan.main_mode || '',
+      groupModePlan.transfer_mode || '',
+      groupModePlan.egress_mode || '',
+      formatMainModeCategoryLabel(groupModePlan.main_mode_category),
+      groupModePlan.travel_pattern,
+      groupModePlan.segments.map((s) => s.canonicalLabel).join(' -> ') || groupModePlan.modeRaw,
+      groupModePlan.decisionCategory,
+      scrubSensitiveText(groupModePlan.classification_reason || ''),
       status,
       group.geoResolution.precisionClass,
       res?.source || 'NONE',
@@ -481,6 +530,8 @@ export function buildMasterResultWorkbook(
       'Urutan_Segmen',
       'Moda_Mentah_Segmen',
       'Moda_Kanonis',
+      'Peran_Moda',
+      'Kategori_Layanan',
       'Layanan_Teramati',
       'Operator_Teramati',
       'Asal_Segmen',
@@ -492,6 +543,7 @@ export function buildMasterResultWorkbook(
       'Jarak_Transit_km',
       'Jarak_Jalan_Kaki_km',
       'Durasi_Menit_Info_Saja',
+      'Faktor_Emisi_kgCO2e_per_pkm',
       'Verifikasi_Layanan',
       'Verifikasi_Transfer',
       'Simpul_Transfer',
@@ -500,12 +552,31 @@ export function buildMasterResultWorkbook(
     ],
   ];
 
+  const approvedFactors = snapshot.approvedEmissionFactors;
   for (const item of mappedRows) {
     if (!item.result || item.result.segments.length === 0) continue;
     const allowNumeric =
       isOfficialValidStatus(item.status) && item.result.source !== 'DRY_RUN_MOCK';
     for (const seg of item.result.segments) {
       const segOk = allowNumeric && seg.status === 'COMPLETED' && seg.distanceMeters !== null;
+      const matchedPlanSeg = item.row.modePlan.segments.find(
+        (ps) => ps.segmentIndex === seg.segmentIndex
+      );
+      const segRole = seg.segmentRole ?? matchedPlanSeg?.segmentRole ?? null;
+      const segCategory =
+        seg.serviceCategory ??
+        matchedPlanSeg?.serviceCategory ??
+        getServiceCategoryForMode(seg.canonicalModeId);
+      const approved = approvedFactors?.[seg.canonicalModeId];
+      const validFactor =
+        approved &&
+        approved.sourceCitation?.trim() &&
+        approved.unit?.trim() &&
+        typeof approved.factorKgCo2ePerPkm === 'number' &&
+        Number.isFinite(approved.factorKgCo2ePerPkm)
+          ? approved.factorKgCo2ePerPkm
+          : '';
+
       segAoa.push([
         item.row.respondentId,
         item.row.sourceRowNumber,
@@ -513,6 +584,8 @@ export function buildMasterResultWorkbook(
         seg.segmentIndex,
         seg.rawModeText,
         seg.canonicalModeId,
+        formatSegmentRoleLabel(segRole),
+        segCategory,
         seg.serviceNameObserved || '',
         seg.agencyNameObserved || '',
         seg.originLabel,
@@ -524,6 +597,7 @@ export function buildMasterResultWorkbook(
         segOk ? roundKm2(seg.transitDistanceMeters) : '',
         segOk ? roundKm2(seg.walkingAccessMeters) : '',
         segOk ? roundMinutes(seg.durationSeconds) : '',
+        validFactor,
         seg.serviceVerificationStatus,
         seg.transferVerificationStatus,
         seg.transferHubName || '',

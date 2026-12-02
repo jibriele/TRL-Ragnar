@@ -240,6 +240,20 @@ export const SAMPLE_MASTER_ROWS: readonly SampleMasterRow[] = [
     Kategori_Energi_Kendaraan: 'BBM',
     Frekuensi_Hari_Per_Minggu_Est: 5,
   },
+  {
+    ID_Master: 'TRK-016',
+    Nama_Responden: 'Contoh Responden 16',
+    Email: 'contoh16@example.test',
+    Lokasi_Asal_Mentah: 'Perumahan Depok Jaya, Pancoran Mas',
+    Kecamatan_Teridentifikasi: 'Pancoran Mas',
+    Kota_Kabupaten_Teridentifikasi: 'Kota Depok',
+    Moda_Utama_Terstandar: 'Transportasi Umum Massal',
+    Moda_Detail_Pergi_1: 'Sepeda Motor -> KRL Commuter Line -> TransJakarta',
+    Moda_Transit_Pergi_2_sd_5: '',
+    Moda_Detail_Pulang_1: 'TransJakarta -> KRL Commuter Line -> Sepeda Motor',
+    Kategori_Energi_Kendaraan: 'Campuran',
+    Frekuensi_Hari_Per_Minggu_Est: 5,
+  },
 ];
 
 /**

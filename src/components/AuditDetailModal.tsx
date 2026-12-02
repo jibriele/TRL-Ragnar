@@ -1,13 +1,45 @@
 import {useEffect} from 'react';
-import {AlertTriangle, X} from 'lucide-react';
+import {AlertTriangle, ArrowRight, X} from 'lucide-react';
+import type {ApprovedEmissionFactor, ModeSegmentRole} from '../domain/types';
 import type {MappedRespondentOutput} from '../exporters/masterExporter';
+import {
+  formatConfidenceLabel,
+  formatMainModeCategoryLabel,
+  formatSegmentRoleLabel,
+  formatServiceVerificationLabel,
+  formatTransferVerificationLabel,
+  formatTravelPatternLabel,
+  getServiceCategoryForMode,
+  hydrateModePlanIfLegacy,
+} from '../intelligence/modeParser';
+import {describeModeDecisionLabel} from '../routing/routePolicy';
 
 interface AuditDetailModalProps {
   item: MappedRespondentOutput | null;
+  approvedEmissionFactors?: Record<string, ApprovedEmissionFactor>;
   onClose: () => void;
 }
 
-export function AuditDetailModal({item, onClose}: AuditDetailModalProps) {
+function segmentRoleToneClass(role?: ModeSegmentRole | null): string {
+  switch (role) {
+    case 'ACCESS_FEEDER':
+      return 'border-amber-200 bg-amber-50/70 text-amber-900';
+    case 'MAIN_MODE':
+      return 'border-blue-200 bg-blue-50/80 text-[#1E3A8A]';
+    case 'TRANSFER_MODE':
+      return 'border-teal-200 bg-teal-50/70 text-teal-900';
+    case 'EGRESS_MODE':
+      return 'border-slate-200 bg-slate-100/80 text-slate-800';
+    default:
+      return 'border-rose-200 bg-rose-50/70 text-rose-900';
+  }
+}
+
+export function AuditDetailModal({
+  item,
+  approvedEmissionFactors,
+  onClose,
+}: AuditDetailModalProps) {
   useEffect(() => {
     if (!item) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -20,8 +52,76 @@ export function AuditDetailModal({item, onClose}: AuditDetailModalProps) {
   if (!item) return null;
 
   const {row, result, status, outputFields} = item;
+  const modePlan = hydrateModePlanIfLegacy(row.modePlan);
   const audit = result?.selectionAudit;
   const distVal = result?.distanceValidation;
+
+  const hasExecutedSegments = Boolean(result && result.segments.length > 0);
+  const displaySegments = hasExecutedSegments
+    ? result!.segments.map((seg) => {
+        const planSeg = modePlan.segments.find((ps) => ps.segmentIndex === seg.segmentIndex);
+        const role = seg.segmentRole ?? planSeg?.segmentRole ?? null;
+        const serviceCategory =
+          seg.serviceCategory ??
+          planSeg?.serviceCategory ??
+          getServiceCategoryForMode(seg.canonicalModeId);
+        const factor = approvedEmissionFactors?.[seg.canonicalModeId];
+        const validFactor =
+          factor && factor.sourceCitation?.trim() && factor.unit?.trim()
+            ? factor.factorKgCo2ePerPkm
+            : null;
+        return {
+          segmentIndex: seg.segmentIndex,
+          modeLabel: seg.serviceNameObserved || planSeg?.canonicalLabel || seg.rawModeText,
+          agencyLabel: seg.agencyNameObserved,
+          serviceCategory,
+          segmentRole: role,
+          originLabel: seg.originLabel,
+          originPlaceId: seg.originPlaceId || null,
+          destinationLabel: seg.destinationLabel,
+          destinationPlaceId: seg.destinationPlaceId || null,
+          distanceMeters: seg.distanceMeters,
+          serviceVerificationStatus: seg.serviceVerificationStatus,
+          transferVerificationStatus: seg.transferVerificationStatus,
+          transferHubName: seg.transferHubName,
+          emissionFactor: seg.emissionFactorKgCo2ePerPkm ?? validFactor,
+          status: seg.status,
+          errorMessage: seg.errorMessage,
+        };
+      })
+    : modePlan.segments.map((ps) => {
+        const factor = approvedEmissionFactors?.[ps.canonicalModeId];
+        const validFactor =
+          factor && factor.sourceCitation?.trim() && factor.unit?.trim()
+            ? factor.factorKgCo2ePerPkm
+            : null;
+        return {
+          segmentIndex: ps.segmentIndex,
+          modeLabel: ps.canonicalLabel,
+          agencyLabel: null,
+          serviceCategory: ps.serviceCategory,
+          segmentRole: ps.segmentRole,
+          originLabel:
+            ps.segmentIndex === 1
+              ? row.geoResolution.normalizedQuery || row.geoResolution.originRawCombined || 'Titik asal responden'
+              : 'Menunggu simpul transfer',
+          originPlaceId: null,
+          destinationLabel:
+            ps.segmentIndex === modePlan.segments.length
+              ? 'Universitas Trisakti Kampus A'
+              : 'Simpul stasiun / halte akses',
+          destinationPlaceId: null,
+          distanceMeters: null,
+          serviceVerificationStatus: ps.requiresServiceVerification
+            ? ('SERVICE_UNVERIFIED' as const)
+            : ('NOT_APPLICABLE' as const),
+          transferVerificationStatus: 'NOT_APPLICABLE' as const,
+          transferHubName: null,
+          emissionFactor: validFactor,
+          status: 'BELUM_DIHITUNG' as const,
+          errorMessage: null,
+        };
+      });
 
   return (
     <div
@@ -32,13 +132,13 @@ export function AuditDetailModal({item, onClose}: AuditDetailModalProps) {
       onClick={onClose}
     >
       <div
-        className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white"
+        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-4">
           <div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="font-display text-base font-bold text-slate-900">
                 Audit Keputusan Rute — {row.respondentId}
               </h2>
@@ -124,99 +224,268 @@ export function AuditDetailModal({item, onClose}: AuditDetailModalProps) {
             </div>
           </div>
 
-          {/* 1. Geographic & Mode Intelligence */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5 rounded-lg border border-slate-200 p-4">
-              <h3 className="font-display text-xs font-semibold text-slate-900">
-                Resolusi Geografis &amp; Presisi Asal
+          {/* 1. Full Mode Classification & Role Separation Panel */}
+          <section className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/40 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-xs font-bold text-slate-900">
+                Klasifikasi &amp; Peran Moda Transportasi (Perjalanan Pergi)
               </h3>
-              <dl className="space-y-1 text-slate-600">
-                <div>
-                  <dt className="inline text-slate-400">Asal Mentah: </dt>
-                  <dd className="inline text-slate-800">
-                    {row.geoResolution.originRawCombined || '—'}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="inline text-slate-400">Presisi: </dt>
-                  <dd className="inline font-mono font-medium text-slate-900">
-                    {row.geoResolution.precisionClass}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="inline text-slate-400">Titik Terpakai: </dt>
-                  <dd className="inline text-slate-800">
-                    {String(outputFields.Titik_Asal_Terpakai) || 'Tidak dikirim ke API'}
-                  </dd>
-                </div>
-                {result?.resolvedOrigin && (
-                  <>
-                    <div>
-                      <dt className="inline text-slate-400">Origin Place ID: </dt>
-                      <dd className="inline font-mono text-[11px] text-slate-800">
-                        {result.resolvedOrigin.placeId}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="inline text-slate-400">Koordinat: </dt>
-                      <dd className="inline font-mono text-[11px] text-slate-700">
-                        {result.resolvedOrigin.lat.toFixed(5)}, {result.resolvedOrigin.lng.toFixed(5)}
-                      </dd>
-                    </div>
-                  </>
-                )}
-                {row.geoResolution.proxyMethodNote && (
-                  <p className="pt-1 text-amber-800">{row.geoResolution.proxyMethodNote}</p>
-                )}
-                {row.geoResolution.homonymWarning && (
-                  <p className="pt-1 text-rose-700">{row.geoResolution.homonymWarning}</p>
-                )}
-                {row.geoResolution.blockReason && (
-                  <p className="pt-1 text-rose-700">{row.geoResolution.blockReason}</p>
-                )}
-              </dl>
+              <span className="text-[11px] font-medium text-slate-600">
+                {formatTravelPatternLabel(modePlan.travel_pattern)} · Keyakinan:{' '}
+                <strong className="text-slate-900">
+                  {formatConfidenceLabel(modePlan.mode_classification_confidence)}
+                </strong>{' '}
+                ({describeModeDecisionLabel(modePlan.decisionCategory)})
+              </span>
             </div>
 
-            <div className="space-y-1.5 rounded-lg border border-slate-200 p-4">
-              <h3 className="font-display text-xs font-semibold text-slate-900">
-                Parser Moda (Khusus Perjalanan Pergi)
-              </h3>
-              <dl className="space-y-1 text-slate-600">
-                <div>
-                  <dt className="inline text-slate-400">Moda Mentah: </dt>
-                  <dd className="inline text-slate-800">{row.modePlan.modeRaw || '—'}</dd>
-                </div>
-                <div>
-                  <dt className="inline text-slate-400">Kategori / Confidence: </dt>
-                  <dd className="inline font-mono font-medium text-slate-900">
-                    {row.modePlan.decisionCategory} ({row.modePlan.confidence})
-                  </dd>
-                </div>
-                <div>
-                  <dt className="inline text-slate-400">Moda Terpakai: </dt>
-                  <dd className="inline text-slate-800">
-                    {String(outputFields.Moda_Terpakai) || '—'}
-                  </dd>
-                </div>
-                {row.modePlan.unselectedPipeAlternatives.length > 0 && (
-                  <p className="pt-1 text-slate-700">
-                    <strong>Alternatif `|` tidak dipilih:</strong>{' '}
-                    {row.modePlan.unselectedPipeAlternatives.join(', ')} (
-                    {row.modePlan.pipePolicyNote})
-                  </p>
-                )}
-                {row.modePlan.returnColumnIgnored && (
-                  <p className="pt-1 text-slate-500">
-                    Kolom pulang ({row.modeReturnIgnoredRaw}) diabaikan dari routing berangkat.
-                  </p>
-                )}
-              </dl>
-            </div>
-          </div>
+            {/* Visual ordered chain showing each segment with its role */}
+            {modePlan.segments.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 border-y border-slate-200/80 py-2.5">
+                {modePlan.segments.map((seg, idx) => (
+                  <div key={seg.segmentIndex} className="flex items-center gap-2">
+                    <div
+                      className={`rounded-md border px-2.5 py-1.5 ${segmentRoleToneClass(seg.segmentRole)}`}
+                    >
+                      <div className="text-[10px] font-semibold tracking-wide uppercase opacity-80">
+                        Segmen {seg.segmentIndex} · {formatSegmentRoleLabel(seg.segmentRole)}
+                      </div>
+                      <div className="text-xs font-bold">{seg.canonicalLabel}</div>
+                    </div>
+                    {idx < modePlan.segments.length - 1 && (
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
 
-          {/* 2. Candidate Evaluation Table */}
+            {/* All 10 separated classification fields in clear Indonesian */}
+            <dl className="grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2">
+              <div>
+                <dt className="text-[11px] font-medium text-slate-500">Moda Mentah Responden</dt>
+                <dd className="mt-0.5 text-slate-900">
+                  {modePlan.raw_mode_response || modePlan.modeRaw || '—'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] font-medium text-slate-500">
+                  Rangkaian Moda Dinormalisasi
+                </dt>
+                <dd className="mt-0.5 text-slate-900">
+                  {modePlan.normalized_mode_chain.length > 0
+                    ? modePlan.normalized_mode_chain.join(' → ')
+                    : '—'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] font-medium text-slate-500">
+                  Moda Pengumpan (Access / Feeder)
+                </dt>
+                <dd className="mt-0.5 font-medium text-slate-900">
+                  {modePlan.access_mode || <span className="font-normal text-slate-400">Tidak ada</span>}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] font-medium text-slate-500">Moda Utama</dt>
+                <dd className="mt-0.5 font-bold text-[#1E3A8A]">
+                  {modePlan.main_mode || (
+                    <span className="font-medium text-rose-700">Perlu Review (Belum Ditetapkan)</span>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] font-medium text-slate-500">
+                  Moda Transfer / Lanjutan
+                </dt>
+                <dd className="mt-0.5 font-medium text-slate-900">
+                  {modePlan.transfer_mode || <span className="font-normal text-slate-400">Tidak ada</span>}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] font-medium text-slate-500">Moda Akhir (Egress)</dt>
+                <dd className="mt-0.5 font-medium text-slate-900">
+                  {modePlan.egress_mode || <span className="font-normal text-slate-400">Tidak ada</span>}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] font-medium text-slate-500">Kategori Moda Utama</dt>
+                <dd className="mt-0.5 font-semibold text-slate-900">
+                  {formatMainModeCategoryLabel(modePlan.main_mode_category)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] font-medium text-slate-500">Pola Perjalanan</dt>
+                <dd className="mt-0.5 font-medium text-slate-900">
+                  {formatTravelPatternLabel(modePlan.travel_pattern)}
+                </dd>
+              </div>
+              <div className="sm:col-span-2">
+                <dt className="text-[11px] font-medium text-slate-500">Alasan Klasifikasi</dt>
+                <dd className="mt-0.5 leading-relaxed text-slate-800">
+                  {modePlan.classification_reason}
+                </dd>
+              </div>
+            </dl>
+
+            {modePlan.unselectedPipeAlternatives.length > 0 && (
+              <p className="rounded-md border border-slate-200 bg-white px-3 py-2 text-slate-700">
+                <strong>Alternatif pemisah &ldquo;|&rdquo; yang tidak dipilih:</strong>{' '}
+                {modePlan.unselectedPipeAlternatives.join(', ')}. {modePlan.pipePolicyNote}
+              </p>
+            )}
+            {modePlan.returnColumnIgnored && (
+              <p className="text-slate-500">
+                Kolom perjalanan pulang ({row.modeReturnIgnoredRaw}) diabaikan dari perhitungan rute pergi.
+              </p>
+            )}
+          </section>
+
+          {/* 2. Geographic Resolution */}
+          <section className="space-y-1.5 rounded-lg border border-slate-200 p-4">
+            <h3 className="font-display text-xs font-semibold text-slate-900">
+              Resolusi Geografis &amp; Presisi Asal
+            </h3>
+            <dl className="grid grid-cols-1 gap-x-6 gap-y-1.5 text-slate-600 sm:grid-cols-2">
+              <div>
+                <dt className="inline text-slate-400">Asal Mentah: </dt>
+                <dd className="inline text-slate-800">
+                  {row.geoResolution.originRawCombined || '—'}
+                </dd>
+              </div>
+              <div>
+                <dt className="inline text-slate-400">Presisi: </dt>
+                <dd className="inline font-mono font-medium text-slate-900">
+                  {row.geoResolution.precisionClass}
+                </dd>
+              </div>
+              <div className="sm:col-span-2">
+                <dt className="inline text-slate-400">Titik Terpakai: </dt>
+                <dd className="inline text-slate-800">
+                  {String(outputFields.Titik_Asal_Terpakai) || 'Tidak dikirim ke API'}
+                </dd>
+              </div>
+              {result?.resolvedOrigin && (
+                <>
+                  <div>
+                    <dt className="inline text-slate-400">Origin Place ID: </dt>
+                    <dd className="inline font-mono text-[11px] text-slate-800">
+                      {result.resolvedOrigin.placeId}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="inline text-slate-400">Koordinat: </dt>
+                    <dd className="inline font-mono text-[11px] text-slate-700">
+                      {result.resolvedOrigin.lat.toFixed(5)}, {result.resolvedOrigin.lng.toFixed(5)}
+                    </dd>
+                  </div>
+                </>
+              )}
+            </dl>
+            {row.geoResolution.proxyMethodNote && (
+              <p className="pt-1 text-amber-800">{row.geoResolution.proxyMethodNote}</p>
+            )}
+            {row.geoResolution.homonymWarning && (
+              <p className="pt-1 text-rose-700">{row.geoResolution.homonymWarning}</p>
+            )}
+            {row.geoResolution.blockReason && (
+              <p className="pt-1 text-rose-700">{row.geoResolution.blockReason}</p>
+            )}
+          </section>
+
+          {/* 3. Segment Breakdown (always shown when segments exist, with separate distances & roles) */}
+          {displaySegments.length > 0 && (
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h3 className="font-display text-xs font-semibold text-slate-900">
+                  Rincian Segmen Perjalanan ({displaySegments.length} segmen — jarak &amp; emisi
+                  dipisahkan per moda)
+                </h3>
+                {!hasExecutedSegments && (
+                  <span className="text-[11px] text-slate-500">Rencana segmen (belum dihitung)</span>
+                )}
+              </div>
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="w-full border-collapse text-left text-[11px]">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                      <th className="px-3 py-2 font-semibold">#</th>
+                      <th className="px-3 py-2 font-semibold">Moda &amp; Kategori Layanan</th>
+                      <th className="px-3 py-2 font-semibold">Peran Moda</th>
+                      <th className="px-3 py-2 font-semibold">Asal → Tujuan Segmen</th>
+                      <th className="px-3 py-2 text-right font-semibold">Jarak (km)</th>
+                      <th className="px-3 py-2 font-semibold">Verifikasi Layanan &amp; Transfer</th>
+                      <th className="px-3 py-2 text-right font-semibold">Faktor Emisi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {displaySegments.map((seg) => (
+                      <tr key={seg.segmentIndex}>
+                        <td className="px-3 py-2 font-mono text-slate-700">{seg.segmentIndex}</td>
+                        <td className="px-3 py-2">
+                          <div className="font-semibold text-slate-900">{seg.modeLabel}</div>
+                          <div className="text-[10px] text-slate-500">{seg.serviceCategory}</div>
+                          {seg.agencyLabel && (
+                            <div className="text-[10px] text-slate-500">Operator: {seg.agencyLabel}</div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 font-medium text-slate-800">
+                          {formatSegmentRoleLabel(seg.segmentRole)}
+                        </td>
+                        <td className="px-3 py-2 text-slate-700">
+                          <div>
+                            {seg.originLabel} → {seg.destinationLabel}
+                          </div>
+                          {(seg.originPlaceId || seg.destinationPlaceId) && (
+                            <div className="font-mono text-[10px] text-slate-400">
+                              {seg.originPlaceId || '—'} → {seg.destinationPlaceId || '—'}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-medium tabular-nums text-slate-900">
+                          {seg.distanceMeters !== null
+                            ? (seg.distanceMeters / 1000).toFixed(2)
+                            : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600">
+                          <div
+                            className={
+                              seg.serviceVerificationStatus === 'SERVICE_UNVERIFIED'
+                                ? 'font-medium text-amber-800'
+                                : undefined
+                            }
+                          >
+                            {formatServiceVerificationLabel(seg.serviceVerificationStatus)}
+                          </div>
+                          {seg.transferVerificationStatus !== 'NOT_APPLICABLE' && (
+                            <div
+                              className={
+                                seg.transferVerificationStatus === 'TRANSFER_BELUM_TERVERIFIKASI'
+                                  ? 'font-semibold text-rose-700'
+                                  : 'text-emerald-700'
+                              }
+                            >
+                              {formatTransferVerificationLabel(seg.transferVerificationStatus)}
+                              {seg.transferHubName ? ` (${seg.transferHubName})` : ''}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-[10px] text-slate-600 tabular-nums">
+                          {seg.emissionFactor !== null
+                            ? `${seg.emissionFactor} kgCO2e/pkm`
+                            : 'Belum ditetapkan'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* 4. Candidate Evaluation Table */}
           {audit && audit.evaluatedCandidates.length > 0 && (
-            <div className="space-y-2">
+            <section className="space-y-2">
               <h3 className="font-display text-xs font-semibold text-slate-900">
                 Evaluasi Kandidat Rute ({audit.candidatesInspectedCount} kandidat diperiksa —
                 Respondent First, Distance Second)
@@ -278,77 +547,10 @@ export function AuditDetailModal({item, onClose}: AuditDetailModalProps) {
                   </tbody>
                 </table>
               </div>
-            </div>
+            </section>
           )}
 
-          {/* 3. Segment Breakdown */}
-          {result && result.segments.length > 0 && (
-            <div className="space-y-2">
-              <h3 className="font-display text-xs font-semibold text-slate-900">
-                Rincian Segmen Perjalanan ({result.segments.length} segmen)
-              </h3>
-              <div className="overflow-x-auto rounded-lg border border-slate-200">
-                <table className="w-full border-collapse text-left text-[11px]">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                      <th className="px-3 py-2 font-semibold">#</th>
-                      <th className="px-3 py-2 font-semibold">Moda &amp; Layanan</th>
-                      <th className="px-3 py-2 font-semibold">Rute Segmen</th>
-                      <th className="px-3 py-2 text-right font-semibold">Jarak (km)</th>
-                      <th className="px-3 py-2 font-semibold">Verifikasi Layanan / Transfer</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {result.segments.map((seg) => (
-                      <tr key={seg.segmentIndex}>
-                        <td className="px-3 py-2 font-mono">{seg.segmentIndex}</td>
-                        <td className="px-3 py-2">
-                          <div className="font-medium text-slate-900">
-                            {seg.serviceNameObserved || seg.canonicalModeId}
-                          </div>
-                          {seg.agencyNameObserved && (
-                            <div className="text-slate-500">{seg.agencyNameObserved}</div>
-                          )}
-                        </td>
-                        <td className="px-3 py-2 text-slate-700">
-                          <div>
-                            {seg.originLabel} → {seg.destinationLabel}
-                          </div>
-                          {(seg.originPlaceId || seg.destinationPlaceId) && (
-                            <div className="font-mono text-[10px] text-slate-400">
-                              {seg.originPlaceId || '—'} → {seg.destinationPlaceId || '—'}
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono tabular-nums">
-                          {seg.distanceMeters !== null
-                            ? (seg.distanceMeters / 1000).toFixed(2)
-                            : '—'}
-                        </td>
-                        <td className="px-3 py-2 text-slate-600">
-                          <div>Layanan: {seg.serviceVerificationStatus}</div>
-                          {seg.transferVerificationStatus !== 'NOT_APPLICABLE' && (
-                            <div
-                              className={
-                                seg.transferVerificationStatus === 'TRANSFER_BELUM_TERVERIFIKASI'
-                                  ? 'font-semibold text-rose-700'
-                                  : 'text-emerald-700'
-                              }
-                            >
-                              Transfer: {seg.transferVerificationStatus}
-                              {seg.transferHubName ? ` (${seg.transferHubName})` : ''}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {/* 4. Validation Notes & Fingerprint */}
+          {/* 5. Validation Notes & Fingerprint */}
           <div className="rounded-lg bg-slate-50 p-3.5 text-[11px] text-slate-600">
             <div className="font-mono text-slate-500">
               Route Fingerprint: {row.routeFingerprint}

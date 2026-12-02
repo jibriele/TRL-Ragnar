@@ -7,6 +7,12 @@ import type {
   RouteGroup,
 } from '../domain/types';
 import {isOfficialValidStatus} from '../automation/jobScheduler';
+import {
+  formatMainModeCategoryLabel,
+  formatSegmentRoleLabel,
+  getServiceCategoryForMode,
+  hydrateModePlanIfLegacy,
+} from '../intelligence/modeParser';
 import {scrubSensitiveText} from '../provider/googleMapsGateway';
 import {metersToKm2Decimals} from '../routing/distanceValidation';
 
@@ -194,6 +200,10 @@ export function buildCarbonEmissionFinalWorkbook(
     'Asal_Ringkas',
     'Tujuan',
     'Moda_Utama',
+    'Kategori_Moda_Utama',
+    'Moda_Pengumpan_Access',
+    'Moda_Transfer',
+    'Moda_Egress',
     'Pola_Perjalanan',
     'Urutan_Moda',
     'Jarak_Satu_Arah_km',
@@ -212,6 +222,8 @@ export function buildCarbonEmissionFinalWorkbook(
     'ID_Responden_Anonim',
     'Nomor_Segmen',
     'Moda_Segmen',
+    'Peran_Moda',
+    'Kategori_Layanan',
     'Asal_Segmen',
     'Tujuan_Segmen',
     'Jarak_Segmen_km',
@@ -249,23 +261,31 @@ export function buildCarbonEmissionFinalWorkbook(
       Number.isFinite(result.totalDistanceMeters) &&
       result.totalDistanceMeters > 0;
 
+    const modePlan = hydrateModePlanIfLegacy(row.modePlan);
     const primaryModeId: CanonicalModeId =
-      row.modePlan.segments[0]?.canonicalModeId || 'UNKNOWN';
-    for (const seg of row.modePlan.segments) {
+      modePlan.primaryMainModeId ||
+      modePlan.segments.find((s) => s.segmentRole === 'MAIN_MODE')?.canonicalModeId ||
+      modePlan.segments[0]?.canonicalModeId ||
+      'UNKNOWN';
+    for (const seg of modePlan.segments) {
       observedModeIds.add(seg.canonicalModeId);
     }
-    if (row.modePlan.segments.length === 0) observedModeIds.add('UNKNOWN');
+    if (modePlan.segments.length === 0) observedModeIds.add('UNKNOWN');
 
     const modaUtamaLabel =
-      row.modePlan.segments[0]?.canonicalLabel ||
+      modePlan.main_mode ||
       MODE_LABELS[primaryModeId] ||
-      row.modePlan.modeRaw ||
+      modePlan.modeRaw ||
       '—';
-    const polaPerjalanan = row.modePlan.isMultimodal ? 'MULTIMODA' : 'TUNGGAL';
+    const kategoriModaUtamaLabel = formatMainModeCategoryLabel(modePlan.main_mode_category);
+    const accessModeLabel = modePlan.access_mode || '';
+    const transferModeLabel = modePlan.transfer_mode || '';
+    const egressModeLabel = modePlan.egress_mode || '';
+    const polaPerjalanan = modePlan.travel_pattern;
     const urutanModa =
-      row.modePlan.segments.length > 0
-        ? row.modePlan.segments.map((s) => s.canonicalLabel).join(' -> ')
-        : row.modePlan.modeRaw || '—';
+      modePlan.segments.length > 0
+        ? modePlan.segments.map((s) => s.canonicalLabel).join(' -> ')
+        : modePlan.modeRaw || '—';
 
     const oneWayKm = isValid ? metersToKm2Decimals(result!.totalDistanceMeters) : null;
     const roundTripKm =
@@ -278,7 +298,7 @@ export function buildCarbonEmissionFinalWorkbook(
       reviewOrIncompleteRespondents++;
     }
 
-    // Emission factor lookup (STRICT: never fabricate!)
+    // Emission factor lookup (STRICT: never fabricate, never double-count segments!)
     let factorVal: number | '' = '';
     let factorSource = '';
     let factorUnit = '';
@@ -309,13 +329,19 @@ export function buildCarbonEmissionFinalWorkbook(
           qualityStatus = 'FAKTOR_BELUM_DITETAPKAN';
         }
       } else {
-        // Multimodal: only sum emission if EVERY segment has valid distance AND approved cited factor
+        // Multimodal: sum emission strictly ONCE per unique segmentIndex using each segment's own mode factor
+        // (feeder motor uses motor factor; KRL uses KRL factor; TransJakarta uses TJ factor — NEVER merged!)
         const segs = result?.segments || [];
+        const seenSegIndices = new Set<number>();
         let allSegsHaveFactor = segs.length > 0;
         let sumEmission = 0;
         const usedSources = new Set<string>();
 
         for (const seg of segs) {
+          if (seenSegIndices.has(seg.segmentIndex)) {
+            continue;
+          }
+          seenSegIndices.add(seg.segmentIndex);
           const segKm = metersToKm2Decimals(seg.distanceMeters);
           const approved = getValidApprovedFactor(seg.canonicalModeId, approvedFactors);
           if (segKm === null || !approved) {
@@ -352,6 +378,10 @@ export function buildCarbonEmissionFinalWorkbook(
       scrubSensitiveText(buildConciseOrigin(row)),
       scrubSensitiveText(destinationLabel),
       scrubSensitiveText(modaUtamaLabel),
+      kategoriModaUtamaLabel,
+      scrubSensitiveText(accessModeLabel),
+      scrubSensitiveText(transferModeLabel),
+      scrubSensitiveText(egressModeLabel),
       polaPerjalanan,
       scrubSensitiveText(urutanModa),
       oneWayKm !== null ? oneWayKm : '',
@@ -365,19 +395,31 @@ export function buildCarbonEmissionFinalWorkbook(
       qualityStatus,
     ]);
 
-    // Sheet 3: DETAIL_SEGMEN (only real valid segments; never synthetic!)
+    // Sheet 3: DETAIL_SEGMEN (only real valid segments; never synthetic, never double-counted!)
     if (isValid && result && result.segments.length > 0) {
+      const emittedSegIndices = new Set<number>();
       for (const seg of result.segments) {
+        if (emittedSegIndices.has(seg.segmentIndex)) continue;
+        emittedSegIndices.add(seg.segmentIndex);
+
         const segKm = metersToKm2Decimals(seg.distanceMeters);
         const approved = getValidApprovedFactor(seg.canonicalModeId, approvedFactors);
         const segFactor: number | '' = approved ? approved.factorKgCo2ePerPkm : '';
         const segEmission: number | '' =
           approved && segKm !== null ? round4(segKm * approved.factorKgCo2ePerPkm) : '';
+        const planSeg = modePlan.segments.find((s) => s.segmentIndex === seg.segmentIndex);
+        const segRole = seg.segmentRole ?? planSeg?.segmentRole ?? null;
+        const segCategory =
+          seg.serviceCategory ??
+          planSeg?.serviceCategory ??
+          getServiceCategoryForMode(seg.canonicalModeId);
 
         segmentAoa.push([
           anonId,
           seg.segmentIndex,
           scrubSensitiveText(seg.serviceNameObserved || MODE_LABELS[seg.canonicalModeId] || seg.canonicalModeId),
+          formatSegmentRoleLabel(segRole),
+          segCategory,
           scrubSensitiveText(seg.originLabel),
           scrubSensitiveText(seg.destinationLabel),
           segKm !== null ? segKm : '',

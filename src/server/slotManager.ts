@@ -1,14 +1,26 @@
 import {
   API_SLOT_IDS,
+  type ApiConnectionStatus,
   type ApiServiceProbeResult,
   type ApiSlotId,
+  type ApiSlotKeySource,
   type ApiSlotPublicView,
   type ApiSlotStatus,
   type ApiSlotsSummaryResponse,
   type PhysicalApiLogRecord,
   type ProviderErrorCategory,
+  type SecretManagerHealthView,
   type SlotSwitchAuditRecord,
 } from '../domain/types';
+import {
+  GoogleSecretManagerStore,
+  SECRET_MANAGER_SETUP_STEPS,
+  SecretManagerUnavailableError,
+  type PersistedSlotRegistryMeta,
+  type SecretStoreProvider,
+} from './secretManagerStore';
+
+export {SecretManagerUnavailableError};
 
 export interface InternalSlotState {
   slotId: ApiSlotId;
@@ -18,6 +30,7 @@ export interface InternalSlotState {
   envVarName: string;
   fallbackEnvVarName: string | null;
   priority: number;
+  updatedAt: string | null;
   lastTestedAt: string | null;
   placesProbe: ApiServiceProbeResult;
   routesProbe: ApiServiceProbeResult;
@@ -258,29 +271,57 @@ function createUntestedProbe(service: 'PLACES_API_NEW' | 'ROUTES_API_V2'): ApiSe
 export interface SlotManagerOptions {
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  secretStore?: SecretStoreProvider;
 }
 
 /**
- * Backend-only 10-Slot Google Maps API Key & Connection Manager (MASTER COMMAND §1–§2).
+ * Backend-only 10-Slot Google Maps API Key & Connection Manager.
  *
  * Security invariants:
- * - Reads API keys strictly from backend environment variables (`GOOGLE_MAPS_API_KEY_SLOT_01`..`10`,
+ * - Persists manually entered API keys STRICTLY in Google Secret Manager (fail-closed if unconfigured).
+ * - Also supports read-only fallback from backend environment variables (`GOOGLE_MAPS_API_KEY_SLOT_01`..`10`,
  *   with `SLOT_01` falling back to `GOOGLE_MAPS_API_KEY`).
  * - NEVER returns raw API keys in any view, log, error, or JSON serialization.
- * - NEVER writes secrets to disk, browser storage, or frontend bundles.
+ * - NEVER writes secrets to local disk, browser storage (localStorage/IndexedDB), or Excel exports.
  * - NEVER auto-rotates keys to bypass QUOTA_EXCEEDED, BILLING_DISABLED, or RATE_LIMITED.
  */
 export class BackendSlotManager {
   private readonly envSource: Record<string, string | undefined>;
   private readonly fetchImpl: typeof fetch;
+  private readonly secretStore: SecretStoreProvider;
   private readonly slots = new Map<ApiSlotId, InternalSlotState>();
+  private readonly secretManagerKeys = new Map<ApiSlotId, string>();
+  private visibleSlotIds: ApiSlotId[] = ['SLOT_01'];
   private activeSlotId: ApiSlotId = 'SLOT_01';
+  private safeFailoverEnabled = false;
+  private secretManagerHealth: SecretManagerHealthView;
   private switchAuditLog: SlotSwitchAuditRecord[] = [];
   private physicalLogs: PhysicalApiLogRecord[] = [];
 
   constructor(options: SlotManagerOptions = {}) {
     this.envSource = options.env ?? process.env;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.secretStore = options.secretStore ?? new GoogleSecretManagerStore({env: this.envSource});
+    this.secretManagerHealth = {
+      configured: Boolean(
+        (this.envSource.GCP_SECRET_MANAGER_PROJECT_ID || '').trim() ||
+          (this.envSource.GOOGLE_CLOUD_PROJECT || '').trim() ||
+          (this.envSource.GCLOUD_PROJECT || '').trim()
+      ),
+      ready: false,
+      providerName: 'Google Secret Manager',
+      projectId:
+        (this.envSource.GCP_SECRET_MANAGER_PROJECT_ID || '').trim() ||
+        (this.envSource.GOOGLE_CLOUD_PROJECT || '').trim() ||
+        (this.envSource.GCLOUD_PROJECT || '').trim() ||
+        null,
+      secretPrefix: (this.envSource.GCP_SECRET_MANAGER_PREFIX || 'trisakti-route-lab').trim(),
+      authMode: 'UNCONFIGURED',
+      message:
+        'Google Secret Manager belum diverifikasi atau belum dikonfigurasi. Penyimpanan manual memerlukan Secret Manager aktif.',
+      setupSteps: SECRET_MANAGER_SETUP_STEPS,
+      checkedAt: new Date().toISOString(),
+    };
 
     for (let i = 0; i < API_SLOT_IDS.length; i++) {
       const slotId = API_SLOT_IDS[i];
@@ -300,6 +341,7 @@ export class BackendSlotManager {
         envVarName,
         fallbackEnvVarName,
         priority: num,
+        updatedAt: null,
         lastTestedAt: null,
         placesProbe: createUntestedProbe('PLACES_API_NEW'),
         routesProbe: createUntestedProbe('ROUTES_API_V2'),
@@ -313,12 +355,125 @@ export class BackendSlotManager {
       });
     }
 
-    // Automatically select the first configured slot as active (defaults to SLOT_01)
+    // Include any env-configured slots in visibleSlotIds and select the first configured slot as active
+    let activePicked = false;
     for (const slotId of API_SLOT_IDS) {
       if (this.getRawKeyForSlot(slotId)) {
-        this.activeSlotId = slotId;
-        break;
+        this.ensureSlotVisible(slotId);
+        if (!activePicked) {
+          this.activeSlotId = slotId;
+          activePicked = true;
+        }
       }
+    }
+  }
+
+  private ensureSlotVisible(slotId: ApiSlotId): void {
+    if (!this.visibleSlotIds.includes(slotId)) {
+      this.visibleSlotIds = [...this.visibleSlotIds, slotId].sort(
+        (a, b) => API_SLOT_IDS.indexOf(a) - API_SLOT_IDS.indexOf(b)
+      );
+    }
+  }
+
+  /**
+   * Loads persisted API keys and non-secret slot metadata from Google Secret Manager
+   * on server startup/restart. Safe no-op if Secret Manager is not yet configured.
+   */
+  public async initialize(): Promise<SecretManagerHealthView> {
+    this.secretManagerHealth = await this.secretStore.checkAvailability();
+    if (!this.secretManagerHealth.ready) {
+      return this.secretManagerHealth;
+    }
+
+    const [loadedKeys, persistedMeta] = await Promise.all([
+      this.secretStore.loadAllSlotKeys(),
+      this.secretStore.loadRegistryMetadata(),
+    ]);
+
+    this.secretManagerKeys.clear();
+    for (const slotId of API_SLOT_IDS) {
+      const k = loadedKeys[slotId];
+      if (k && k.trim()) {
+        this.secretManagerKeys.set(slotId, k.trim());
+        this.ensureSlotVisible(slotId);
+      }
+    }
+
+    if (persistedMeta) {
+      if (this.isValidSlotId(persistedMeta.activeSlotId)) {
+        this.activeSlotId = persistedMeta.activeSlotId;
+      }
+      if (Array.isArray(persistedMeta.visibleSlotIds)) {
+        for (const id of persistedMeta.visibleSlotIds) {
+          if (this.isValidSlotId(id)) this.ensureSlotVisible(id);
+        }
+      }
+      this.safeFailoverEnabled = Boolean(persistedMeta.safeFailoverEnabled);
+
+      for (const slotId of API_SLOT_IDS) {
+        const metaItem = persistedMeta.slots?.[slotId];
+        const slot = this.slots.get(slotId);
+        if (metaItem && slot) {
+          if (metaItem.alias) slot.alias = scrubServerSecretText(metaItem.alias).slice(0, 80);
+          if (typeof metaItem.projectLabel === 'string') {
+            slot.projectLabel = scrubServerSecretText(metaItem.projectLabel).slice(0, 100);
+          }
+          if (Number.isInteger(metaItem.priority)) {
+            slot.priority = Math.max(1, Math.min(10, metaItem.priority));
+          }
+          slot.updatedAt = metaItem.updatedAt ?? slot.updatedAt;
+        }
+      }
+    } else {
+      // Select first configured slot if no metadata persisted yet
+      for (const slotId of API_SLOT_IDS) {
+        if (this.getRawKeyForSlot(slotId)) {
+          this.activeSlotId = slotId;
+          break;
+        }
+      }
+    }
+
+    this.ensureSlotVisible(this.activeSlotId);
+    return this.secretManagerHealth;
+  }
+
+  public async refreshSecretManagerStatus(): Promise<SecretManagerHealthView> {
+    return this.initialize();
+  }
+
+  public getSecretManagerHealth(): SecretManagerHealthView {
+    return {...this.secretManagerHealth, setupSteps: [...this.secretManagerHealth.setupSteps]};
+  }
+
+  private buildRegistryMetaPayload(): PersistedSlotRegistryMeta {
+    const slotsObj: PersistedSlotRegistryMeta['slots'] = {};
+    for (const slotId of API_SLOT_IDS) {
+      const s = this.slots.get(slotId)!;
+      slotsObj[slotId] = {
+        alias: s.alias,
+        projectLabel: s.projectLabel,
+        priority: s.priority,
+        updatedAt: s.updatedAt,
+      };
+    }
+    return {
+      version: 1,
+      activeSlotId: this.activeSlotId,
+      visibleSlotIds: [...this.visibleSlotIds],
+      safeFailoverEnabled: this.safeFailoverEnabled,
+      slots: slotsObj,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  public async persistRegistryMetadataIfReady(): Promise<void> {
+    if (!this.secretManagerHealth.ready) return;
+    try {
+      await this.secretStore.saveRegistryMetadata(this.buildRegistryMetaPayload());
+    } catch {
+      // Non-fatal metadata sync failure; key operations check readiness strictly
     }
   }
 
@@ -326,10 +481,27 @@ export class BackendSlotManager {
     return (API_SLOT_IDS as readonly string[]).includes(value);
   }
 
+  public getKeySourceForSlot(slotId: ApiSlotId): ApiSlotKeySource {
+    if ((this.secretManagerKeys.get(slotId) || '').trim().length > 0) {
+      return 'SECRET_MANAGER';
+    }
+    const slot = this.slots.get(slotId);
+    if (!slot) return 'NONE';
+    const primary = (this.envSource[slot.envVarName] || '').trim();
+    if (primary) return 'ENV_VAR';
+    if (slot.fallbackEnvVarName && (this.envSource[slot.fallbackEnvVarName] || '').trim()) {
+      return 'ENV_VAR';
+    }
+    return 'NONE';
+  }
+
   /**
    * Internal server-only secret lookup. NEVER exported over HTTP!
+   * Precedence: Google Secret Manager -> Backend Environment Variable.
    */
   public getRawKeyForSlot(slotId: ApiSlotId): string {
+    const smKey = (this.secretManagerKeys.get(slotId) || '').trim();
+    if (smKey) return smKey;
     const slot = this.slots.get(slotId);
     if (!slot) return '';
     const primary = (this.envSource[slot.envVarName] || '').trim();
@@ -346,6 +518,163 @@ export class BackendSlotManager {
       slotId: this.activeSlotId,
       slot,
       apiKey: this.getRawKeyForSlot(this.activeSlotId),
+    };
+  }
+
+  /**
+   * Validates and stores an API key securely into Google Secret Manager.
+   * STRICT FAIL-CLOSED: refuses to save if Google Secret Manager is not configured or unreachable!
+   */
+  public async saveSlotApiKey(
+    slotId: ApiSlotId,
+    params: {apiKey: string; alias?: string; projectLabel?: string; priority?: number}
+  ): Promise<ApiSlotPublicView> {
+    const slot = this.slots.get(slotId);
+    if (!slot) {
+      throw new Error(`Slot ${slotId} tidak valid (maksimal 10 slot: SLOT_01..SLOT_10).`);
+    }
+
+    const cleanKey = (params.apiKey || '').trim();
+    if (!cleanKey) {
+      throw new Error('API Key wajib diisi sebelum menyimpan.');
+    }
+    if (cleanKey.length < 16 || cleanKey.length > 256 || /\s/.test(cleanKey)) {
+      throw new Error(
+        'Format API Key tidak valid (minimal 16 karakter, tanpa spasi atau karakter baris baru).'
+      );
+    }
+
+    // Refresh availability right before write so we NEVER silently fall back to insecure storage
+    this.secretManagerHealth = await this.secretStore.checkAvailability();
+    if (!this.secretManagerHealth.ready) {
+      throw new SecretManagerUnavailableError(
+        this.secretManagerHealth.message,
+        this.secretManagerHealth
+      );
+    }
+
+    // Apply optional non-secret metadata validation first
+    if (
+      params.alias !== undefined ||
+      params.projectLabel !== undefined ||
+      params.priority !== undefined
+    ) {
+      this.updateSlotMetadata(slotId, {
+        alias: params.alias,
+        projectLabel: params.projectLabel,
+        priority: params.priority,
+      });
+    }
+
+    // Persist secret to Google Secret Manager
+    await this.secretStore.saveSlotKey(slotId, cleanKey);
+
+    // Update server memory & reset probes so the new key must be verified by real TEST KONEKSI
+    this.secretManagerKeys.set(slotId, cleanKey);
+    slot.updatedAt = new Date().toISOString();
+    slot.lastTestedAt = null;
+    slot.placesProbe = createUntestedProbe('PLACES_API_NEW');
+    slot.routesProbe = createUntestedProbe('ROUTES_API_V2');
+    slot.lastErrorCategory = null;
+    slot.lastErrorMessage = null;
+    this.ensureSlotVisible(slotId);
+
+    // If current active slot had no key, auto-select this newly saved slot
+    if (!this.getRawKeyForSlot(this.activeSlotId)) {
+      this.activeSlotId = slotId;
+    }
+
+    await this.secretStore.saveRegistryMetadata(this.buildRegistryMetaPayload());
+    return this.getPublicSlotView(slotId);
+  }
+
+  /**
+   * Deletes the API key from Google Secret Manager (if stored there) and resets slot metadata/probes.
+   */
+  public async deleteSlotAndSecret(slotId: ApiSlotId): Promise<ApiSlotPublicView> {
+    const slot = this.slots.get(slotId);
+    if (!slot) {
+      throw new Error(`Slot ${slotId} tidak ditemukan.`);
+    }
+
+    const hadSecretManagerKey = this.secretManagerKeys.has(slotId);
+    if (hadSecretManagerKey) {
+      this.secretManagerHealth = await this.secretStore.checkAvailability();
+      if (!this.secretManagerHealth.ready) {
+        throw new SecretManagerUnavailableError(
+          this.secretManagerHealth.message,
+          this.secretManagerHealth
+        );
+      }
+      await this.secretStore.deleteSlotKey(slotId);
+      this.secretManagerKeys.delete(slotId);
+    }
+
+    const view = this.resetSlot(slotId);
+    slot.updatedAt = null;
+
+    // Hide extra empty slots > SLOT_01 when deleted, unless env var still supplies a key
+    if (slotId !== 'SLOT_01' && !this.getRawKeyForSlot(slotId)) {
+      this.visibleSlotIds = this.visibleSlotIds.filter((id) => id !== slotId);
+      if (this.activeSlotId === slotId) {
+        const nextConfigured = API_SLOT_IDS.find((id) => this.getRawKeyForSlot(id).length > 0);
+        this.activeSlotId = nextConfigured || 'SLOT_01';
+      }
+    }
+
+    await this.persistRegistryMetadataIfReady();
+    return this.getPublicSlotView(view.slotId);
+  }
+
+  /**
+   * Reveals the next available slot in the API Manager UI (strictly capped at 10 slots).
+   */
+  public async addNextVisibleSlot(): Promise<ApiSlotId> {
+    const nextSlot = API_SLOT_IDS.find((id) => !this.visibleSlotIds.includes(id));
+    if (!nextSlot) {
+      throw new Error('Maksimal 10 slot API Key telah tercapai (SLOT_01 s.d. SLOT_10).');
+    }
+    this.ensureSlotVisible(nextSlot);
+    await this.persistRegistryMetadataIfReady();
+    return nextSlot;
+  }
+
+  public async setSafeFailoverEnabled(enabled: boolean): Promise<void> {
+    this.safeFailoverEnabled = Boolean(enabled);
+    await this.persistRegistryMetadataIfReady();
+  }
+
+  public isSafeFailoverEnabled(): boolean {
+    return this.safeFailoverEnabled;
+  }
+
+  /**
+   * Attempts safe failover ONLY if enabled, error is auth/config (NEVER quota/billing/rate-limit!),
+   * and a verified healthy standby slot exists on a DIFFERENT Google Cloud project.
+   */
+  public async trySafeFailoverOnError(
+    failedSlotId: ApiSlotId,
+    errorCategory: ProviderErrorCategory
+  ): Promise<{switched: boolean; newSlotId: ApiSlotId | null; reason: string}> {
+    if (!this.safeFailoverEnabled) {
+      return {
+        switched: false,
+        newSlotId: null,
+        reason: 'Failover otomatis nonaktif. Ganti slot secara manual melalui API MANAGER.',
+      };
+    }
+    const evalResult = this.findEligibleStandbySlotForFailover(failedSlotId, errorCategory);
+    if (!evalResult.allowed || !evalResult.standbySlot) {
+      return {switched: false, newSlotId: null, reason: evalResult.reason};
+    }
+    this.activateSlot(evalResult.standbySlot.slotId, {
+      reason: `Failover aman otomatis setelah ${errorCategory} pada ${failedSlotId} (project berbeda terverifikasi).`,
+    });
+    await this.persistRegistryMetadataIfReady();
+    return {
+      switched: true,
+      newSlotId: evalResult.standbySlot.slotId,
+      reason: evalResult.reason,
     };
   }
 
@@ -388,9 +717,51 @@ export class BackendSlotManager {
       return slot.slotId === this.activeSlotId ? 'AKTIF' : 'CADANGAN';
     }
     if (slot.placesProbe.state === 'UNTESTED' && slot.routesProbe.state === 'UNTESTED') {
-      return slot.slotId === this.activeSlotId ? 'TERSIMPAN' : 'TERSIMPAN';
+      return 'TERSIMPAN';
     }
     return 'PERLU_PEMERIKSAAN';
+  }
+
+  private computeConnectionStatus(slot: InternalSlotState): ApiConnectionStatus {
+    const configured = this.getRawKeyForSlot(slot.slotId).length > 0;
+
+    if (slot.lastErrorCategory) {
+      switch (slot.lastErrorCategory) {
+        case 'KEY_INVALID':
+        case 'AUTHENTICATION':
+          return 'INVALID KEY';
+        case 'API_NOT_ENABLED':
+          return 'API NOT ENABLED';
+        case 'BILLING_DISABLED':
+        case 'BILLING':
+          return 'BILLING ERROR';
+        case 'QUOTA_EXCEEDED':
+        case 'QUOTA':
+        case 'RATE_LIMITED':
+        case 'RATE_LIMIT':
+          return 'QUOTA EXCEEDED';
+        case 'PROJECT_CONFIGURATION_ERROR':
+        case 'PERMISSION':
+        case 'INVALID_REQUEST':
+        case 'NETWORK_TEMPORARY_ERROR':
+        case 'NETWORK_TIMEOUT':
+        case 'UNKNOWN_PROVIDER_ERROR':
+        case 'INTERNAL_PROVIDER_ERROR':
+          return 'CONNECTION ERROR';
+        default:
+          break;
+      }
+    }
+
+    if (!configured) return 'EMPTY';
+
+    if (slot.placesProbe.state === 'OK' && slot.routesProbe.state === 'OK') {
+      return 'CONNECTED';
+    }
+    if (slot.placesProbe.state === 'UNTESTED' && slot.routesProbe.state === 'UNTESTED') {
+      return 'SAVED';
+    }
+    return 'CONNECTION ERROR';
   }
 
   public getSameProjectConflictLabels(): string[] {
@@ -431,11 +802,15 @@ export class BackendSlotManager {
       projectLabel: slot.projectLabel,
       envVarName: slot.envVarName,
       fallbackEnvVarName: slot.fallbackEnvVarName,
+      secretNameHint: this.secretStore.getSecretIdForSlot(slot.slotId),
       priority: slot.priority,
       isConfigured,
       isActive: slot.slotId === this.activeSlotId,
+      keySource: this.getKeySourceForSlot(slot.slotId),
       maskedKeyHint: maskApiKeyLast4(rawKey),
       status: this.computeSlotStatus(slot),
+      connectionStatus: this.computeConnectionStatus(slot),
+      updatedAt: slot.updatedAt,
       lastTestedAt: slot.lastTestedAt,
       placesProbe: {...slot.placesProbe},
       routesProbe: {...slot.routesProbe},
@@ -468,12 +843,26 @@ export class BackendSlotManager {
       retriedPhysicalRequests += s.retriedRequests;
     }
 
+    const failoverCandidate = this.findEligibleStandbySlotForFailover(
+      this.activeSlotId,
+      'KEY_INVALID'
+    );
+
     return {
       maxSlots: 10,
       activeSlotId: this.activeSlotId,
       filledCount,
       activeReadyCount,
       standbyCount,
+      visibleSlotIds: [...this.visibleSlotIds],
+      secretManager: this.getSecretManagerHealth(),
+      failoverPolicy: {
+        safeFailoverEnabled: this.safeFailoverEnabled,
+        forbidRotationForQuotaOrBilling: true,
+        nextEligibleStandbySlotId: failoverCandidate.standbySlot?.slotId ?? null,
+        policyNote:
+          'Failover aman hanya berpindah ke slot cadangan terverifikasi (CONNECTED) pada Google Cloud Project berbeda untuk error kunci/konfigurasi (INVALID KEY / API NOT ENABLED). Rotasi untuk mengakali QUOTA EXCEEDED atau BILLING ERROR dilarang keras.',
+      },
       sameProjectConflictLabels: this.getSameProjectConflictLabels(),
       slots: views,
       switchAuditLog: [...this.switchAuditLog],
@@ -717,12 +1106,12 @@ export class BackendSlotManager {
     if (!apiKey) {
       slot.lastTestedAt = now;
       slot.lastErrorCategory = 'KEY_INVALID';
-      slot.lastErrorMessage = `Secret lingkungan server ${slot.envVarName}${slot.fallbackEnvVarName ? ` / ${slot.fallbackEnvVarName}` : ''} belum disetel.`;
+      slot.lastErrorMessage = `API Key untuk ${slotId} belum tersimpan di Google Secret Manager (${this.secretStore.getSecretIdForSlot(slotId)}) maupun env server (${slot.envVarName}).`;
       slot.placesProbe = {
         service: 'PLACES_API_NEW',
         state: 'FAILED',
         errorCode: 'KEY_INVALID',
-        message: 'Secret server belum disetel — 0 request dikirim ke Google.',
+        message: 'API Key belum tersimpan — 0 request dikirim ke Google.',
         latencyMs: 0,
         testedAt: now,
       };
@@ -730,7 +1119,7 @@ export class BackendSlotManager {
         service: 'ROUTES_API_V2',
         state: 'FAILED',
         errorCode: 'KEY_INVALID',
-        message: 'Secret server belum disetel — 0 request dikirim ke Google.',
+        message: 'API Key belum tersimpan — 0 request dikirim ke Google.',
         latencyMs: 0,
         testedAt: now,
       };

@@ -32,7 +32,10 @@ import {
 } from '../automation/jobScheduler';
 import {isPiiColumnName} from '../importers/masterImporter';
 import {resolveGeographicOrigin} from '../intelligence/geographicIntelligence';
-import {parseRespondentModePlan} from '../intelligence/modeParser';
+import {
+  hydrateModePlanIfLegacy,
+  parseRespondentModePlan,
+} from '../intelligence/modeParser';
 import {computeCacheExpiryIso, scrubSensitiveText} from '../provider/googleMapsGateway';
 import {metersToKm2Decimals} from '../routing/distanceValidation';
 import {buildDepartureProfileKey} from '../routing/routePolicy';
@@ -830,6 +833,13 @@ export function exportPortableCheckpointWorkbook(
     'calculation_status',
     'route_input_signature',
     'normalized_mode',
+    'access_mode',
+    'main_mode',
+    'transfer_mode',
+    'egress_mode',
+    'main_mode_category',
+    'mode_classification_confidence',
+    'classification_reason',
     'decision_type',
     'pola_perjalanan',
     'urutan_moda',
@@ -853,6 +863,7 @@ export function exportPortableCheckpointWorkbook(
     'respondent_id',
     'segment_number',
     'segment_mode',
+    'segment_role',
     'segment_origin',
     'segment_destination',
     'segment_distance_km',
@@ -939,15 +950,16 @@ export function exportPortableCheckpointWorkbook(
       routing_input_hash: resolved.routingInputHash,
     });
 
+    const modePlan = hydrateModePlanIfLegacy(row.modePlan);
     const normalizedModeStr =
-      row.modePlan.segments.length > 0
-        ? row.modePlan.segments.map((s) => s.canonicalLabel).join(' -> ')
-        : row.modePlan.modeRaw || '';
+      modePlan.segments.length > 0
+        ? modePlan.segments.map((s) => s.canonicalLabel).join(' -> ')
+        : modePlan.modeRaw || '';
     const modeSequenceCodes =
-      row.modePlan.segments.length > 0
-        ? row.modePlan.segments.map((s) => s.canonicalModeId).join(' -> ')
+      modePlan.segments.length > 0
+        ? modePlan.segments.map((s) => s.canonicalModeId).join(' -> ')
         : 'UNKNOWN';
-    const tripPattern = row.modePlan.isMultimodal ? 'MULTIMODA' : 'TUNGGAL';
+    const tripPattern = modePlan.travel_pattern;
     const resultValidStr = resolved.resultValid ? 'TRUE' : 'FALSE';
     const distCell: string | number =
       resolved.resultValid && resolved.exportPermitted && resolved.distanceOneWayKm !== null
@@ -968,7 +980,14 @@ export function exportPortableCheckpointWorkbook(
       resolved.status,
       resolved.routingInputHash,
       scrubSensitiveText(normalizedModeStr),
-      row.modePlan.decisionCategory,
+      scrubSensitiveText(modePlan.access_mode || ''),
+      scrubSensitiveText(modePlan.main_mode || ''),
+      scrubSensitiveText(modePlan.transfer_mode || ''),
+      scrubSensitiveText(modePlan.egress_mode || ''),
+      modePlan.main_mode_category,
+      modePlan.mode_classification_confidence,
+      scrubSensitiveText(modePlan.classification_reason || ''),
+      modePlan.decisionCategory,
       tripPattern,
       modeSequenceCodes,
       row.geoResolution.precisionClass,
@@ -997,10 +1016,12 @@ export function exportPortableCheckpointWorkbook(
     if (resolved.resultValid && resolved.exportPermitted && resolved.segments.length > 0) {
       for (const seg of resolved.segments) {
         const segKm = metersToKm2Decimals(seg.distanceMeters);
+        const planSeg = modePlan.segments.find((ps) => ps.segmentIndex === seg.segmentIndex);
         segmentAoa.push([
           row.respondentId,
           seg.segmentIndex,
           seg.serviceNameObserved || seg.canonicalModeId,
+          seg.segmentRole ?? planSeg?.segmentRole ?? 'MAIN_MODE',
           scrubSensitiveText(seg.originLabel),
           scrubSensitiveText(seg.destinationLabel),
           segKm !== null ? segKm : '',

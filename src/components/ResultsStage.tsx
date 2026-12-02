@@ -18,6 +18,10 @@ import {
   resolveRowExportOutput,
   type MappedRespondentOutput,
 } from '../exporters/masterExporter';
+import {
+  formatMainModeCategoryLabel,
+  hydrateModePlanIfLegacy,
+} from '../intelligence/modeParser';
 
 interface ResultsStageProps {
   snapshot: PersistedWorkspaceSnapshot;
@@ -165,6 +169,10 @@ export function ResultsStage({
         item.row.routeGroupId.toLowerCase().includes(q) ||
         item.row.geoResolution.originRawCombined.toLowerCase().includes(q) ||
         item.row.modePlan.modeRaw.toLowerCase().includes(q) ||
+        (item.row.modePlan.main_mode || '').toLowerCase().includes(q) ||
+        (item.row.modePlan.access_mode || '').toLowerCase().includes(q) ||
+        (item.row.modePlan.transfer_mode || '').toLowerCase().includes(q) ||
+        (item.row.modePlan.egress_mode || '').toLowerCase().includes(q) ||
         item.status.toLowerCase().includes(q)
       );
     });
@@ -378,7 +386,7 @@ export function ResultsStage({
                 <th className="whitespace-nowrap px-3 py-2.5 font-semibold">ID</th>
                 <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">Grup</th>
                 <th className="px-2.5 py-2.5 font-semibold">Lokasi Asal</th>
-                <th className="px-2.5 py-2.5 font-semibold">Moda Pergi</th>
+                <th className="px-2.5 py-2.5 font-semibold">Moda Utama &amp; Rangkaian</th>
                 <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">Presisi</th>
                 <th className="whitespace-nowrap px-2.5 py-2.5 text-right font-semibold">
                   Jarak (km)
@@ -390,6 +398,18 @@ export function ResultsStage({
             <tbody className="divide-y divide-slate-100">
               {visibleSlice.map((item) => {
                 const distVal = item.outputFields.Jarak_Total_km;
+                const modePlan = hydrateModePlanIfLegacy(item.row.modePlan);
+                const primaryDisplay =
+                  modePlan.main_mode || String(item.outputFields.Moda_Terpakai) || '';
+                const roleHintParts: string[] = [];
+                if (modePlan.access_mode) roleHintParts.push(`Pengumpan: ${modePlan.access_mode}`);
+                if (modePlan.egress_mode) roleHintParts.push(`Egress: ${modePlan.egress_mode}`);
+                const roleHint = roleHintParts.join(' · ');
+                const modeTitle = [
+                  `Moda Utama: ${primaryDisplay || '—'}`,
+                  `Kategori: ${formatMainModeCategoryLabel(modePlan.main_mode_category)}`,
+                  `Rangkaian: ${(modePlan.normalized_mode_chain || []).join(' -> ') || '—'}`,
+                ].join(' | ');
                 return (
                   <tr key={item.row.rowIndex} className="hover:bg-slate-50/80">
                     <td className="whitespace-nowrap px-3 py-2.5 font-mono font-medium text-slate-900">
@@ -406,13 +426,13 @@ export function ResultsStage({
                         <span className="text-slate-400">—</span>
                       )}
                     </td>
-                    <td
-                      className="max-w-[155px] truncate px-2.5 py-2.5 text-slate-800"
-                      title={String(item.outputFields.Moda_Terpakai)}
-                    >
-                      {item.outputFields.Moda_Terpakai || (
-                        <span className="text-slate-400">—</span>
-                      )}
+                    <td className="max-w-[210px] px-2.5 py-2.5 text-slate-800" title={modeTitle}>
+                      <div className="truncate font-medium text-slate-900">
+                        {primaryDisplay || <span className="font-normal text-slate-400">—</span>}
+                      </div>
+                      {roleHint ? (
+                        <div className="truncate text-[10px] text-slate-500">{roleHint}</div>
+                      ) : null}
                     </td>
                     <td className="whitespace-nowrap px-2.5 py-2.5 font-mono text-[11px] text-slate-600">
                       {item.row.geoResolution.precisionClass}
@@ -432,6 +452,7 @@ export function ResultsStage({
                     <td className="whitespace-nowrap px-3 py-2.5 text-right">
                       <button
                         type="button"
+                        aria-label={`Lihat Audit ${item.row.respondentId}`}
                         onClick={() => onInspectRow(item)}
                         className="inline-flex items-center gap-1 text-xs font-medium text-[#1E3A8A] hover:underline"
                       >

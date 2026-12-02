@@ -390,6 +390,70 @@ export function App() {
     [proxyGateway, persistAndSet, refreshServerState]
   );
 
+  const handleSaveSlotKey = useCallback(
+    async (
+      slotId: ApiSlotId,
+      data: {apiKey: string; alias?: string; projectLabel?: string; priority?: number}
+    ) => {
+      try {
+        const res = await proxyGateway.saveSlotKey(slotId, data);
+        setSlotsSummary(res.summary);
+        setStatusNotice(res.message);
+        await refreshServerState();
+        return {ok: true as const, message: res.message};
+      } catch (err) {
+        const maybeSummary = (err as {summary?: ApiSlotsSummaryResponse})?.summary;
+        if (maybeSummary) {
+          setSlotsSummary(maybeSummary);
+        }
+        const msg =
+          err instanceof Error
+            ? err.message
+            : `Gagal menyimpan API Key untuk ${slotId}.`;
+        setStatusNotice(msg);
+        throw err;
+      }
+    },
+    [proxyGateway, refreshServerState]
+  );
+
+  const handleAddSlot = useCallback(async (): Promise<ApiSlotId> => {
+    const res = await proxyGateway.addSlot();
+    setSlotsSummary(res.summary);
+    setStatusNotice(`Slot ${res.slotId} ditambahkan (maksimal 10 slot).`);
+    return res.slotId;
+  }, [proxyGateway]);
+
+  const handleRefreshSecretManager = useCallback(async () => {
+    setIsCheckingHealth(true);
+    try {
+      const res = await proxyGateway.refreshSecretManagerStatus();
+      setSlotsSummary(res.summary);
+      const health = await proxyGateway.healthCheck();
+      setProviderHealth(health);
+      setStatusNotice(res.secretManager.message);
+    } catch (err) {
+      setStatusNotice(
+        err instanceof Error ? err.message : 'Gagal memeriksa status Google Secret Manager.'
+      );
+    } finally {
+      setIsCheckingHealth(false);
+    }
+  }, [proxyGateway]);
+
+  const handleToggleSafeFailover = useCallback(
+    async (enabled: boolean) => {
+      const res = await proxyGateway.updateFailoverPolicy(enabled);
+      setSlotsSummary(res.summary);
+      setStatusNotice(
+        enabled
+          ? 'Failover aman diaktifkan (hanya untuk error kunci/konfigurasi pada project berbeda; dilarang untuk kuota/billing).'
+          : 'Failover aman dinonaktifkan (pergantian slot sepenuhnya manual).'
+      );
+    },
+    [proxyGateway]
+  );
+
   const handleTestSlot = useCallback(
     async (slotId: ApiSlotId) => {
       setTestingSlotId(slotId);
@@ -398,8 +462,8 @@ export function App() {
         setSlotsSummary(res.summary);
         setStatusNotice(
           res.ok
-            ? `Uji koneksi ${slotId} (${res.slot.alias}) BERHASIL — Places API & Routes API siap digunakan.`
-            : `Uji koneksi ${slotId} (${res.slot.alias}): Places=${res.placesProbe.state}, Routes=${res.routesProbe.state} (${res.slot.lastErrorCategory || res.placesProbe.message}).`
+            ? `TEST KONEKSI ${slotId} (${res.slot.alias}): CONNECTED — Places API & Routes API siap digunakan.`
+            : `TEST KONEKSI ${slotId} (${res.slot.alias}): ${res.slot.connectionStatus} (Places=${res.placesProbe.state}, Routes=${res.routesProbe.state}).`
         );
         await refreshServerState();
       } catch (err) {
@@ -415,7 +479,9 @@ export function App() {
     async (slotId: ApiSlotId) => {
       const res = await proxyGateway.resetSlot(slotId);
       setSlotsSummary(res.summary);
-      setStatusNotice(`Metadata dan status uji ${slotId} direset tanpa menghapus hasil perhitungan.`);
+      setStatusNotice(
+        `API Key & metadata ${slotId} berhasil dihapus dari Google Secret Manager tanpa menghapus hasil perhitungan rute.`
+      );
       await refreshServerState();
     },
     [proxyGateway, refreshServerState]
@@ -825,7 +891,11 @@ export function App() {
         )}
       </main>
 
-      <AuditDetailModal item={inspectedRow} onClose={() => setInspectedRow(null)} />
+      <AuditDetailModal
+        item={inspectedRow}
+        approvedEmissionFactors={snapshot.approvedEmissionFactors}
+        onClose={() => setInspectedRow(null)}
+      />
 
       <PortableImportModal
         preview={portableImportPreview}
@@ -843,6 +913,10 @@ export function App() {
         testingSlotId={testingSlotId}
         legacyReports={snapshot.legacyImportReports}
         onTestConnection={() => void refreshServerState()}
+        onRefreshSecretManager={handleRefreshSecretManager}
+        onSaveSlotKey={handleSaveSlotKey}
+        onAddSlot={handleAddSlot}
+        onToggleSafeFailover={handleToggleSafeFailover}
         onUpdateSlot={handleUpdateSlot}
         onActivateSlot={handleActivateSlot}
         onTestSlot={handleTestSlot}

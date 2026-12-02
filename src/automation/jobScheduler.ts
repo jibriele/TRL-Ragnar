@@ -1213,6 +1213,8 @@ export class BatchJobRunner {
                 segmentIndex: 1,
                 rawModeText: segPlan.rawSegmentText,
                 canonicalModeId: segPlan.canonicalModeId,
+                segmentRole: segPlan.segmentRole,
+                serviceCategory: segPlan.serviceCategory,
                 serviceId: segPlan.serviceId,
                 serviceNameObserved: firstTransitStep?.lineName || segPlan.canonicalLabel,
                 agencyNameObserved: firstTransitStep?.agencyName || null,

@@ -18,6 +18,7 @@ import {
   type RespondentModePlan,
   type RouteCandidateInput,
   type RouteSegmentResult,
+  type SecretManagerHealthView,
 } from '../domain/types';
 import {
   getAvailableTransitServicesForRegion,
@@ -521,6 +522,88 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
     };
   }
 
+  async saveSlotKey(
+    slotId: ApiSlotId,
+    body: {apiKey: string; alias?: string; projectLabel?: string; priority?: number}
+  ): Promise<{slot: ApiSlotPublicView; summary: ApiSlotsSummaryResponse; message: string}> {
+    const resp = await fetch(`${this.baseUrl}/api/slots/${encodeURIComponent(slotId)}/key`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const payload = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: {code?: string; message?: string; secretManager?: SecretManagerHealthView};
+      slot?: ApiSlotPublicView;
+      summary?: ApiSlotsSummaryResponse;
+      message?: string;
+    };
+    if (!resp.ok || !payload.slot || !payload.summary) {
+      const code = payload.error?.code ? `[${payload.error.code}] ` : '';
+      const err = new Error(
+        `${code}${payload.error?.message || `Gagal menyimpan API Key untuk ${slotId} (HTTP ${resp.status}).`}`
+      ) as Error & {code?: string; summary?: ApiSlotsSummaryResponse};
+      err.code = payload.error?.code;
+      err.summary = payload.summary;
+      throw err;
+    }
+    return {
+      slot: payload.slot,
+      summary: payload.summary,
+      message: payload.message || `API Key untuk ${slotId} tersimpan di Google Secret Manager.`,
+    };
+  }
+
+  async addSlot(): Promise<{slotId: ApiSlotId; summary: ApiSlotsSummaryResponse}> {
+    const resp = await fetch(`${this.baseUrl}/api/slots/add`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+    });
+    const payload = (await resp.json().catch(() => ({}))) as {
+      error?: {message?: string};
+      slotId?: ApiSlotId;
+      summary?: ApiSlotsSummaryResponse;
+    };
+    if (!resp.ok || !payload.slotId || !payload.summary) {
+      throw new Error(payload.error?.message || 'Maksimal 10 slot API Key telah tercapai.');
+    }
+    return {slotId: payload.slotId, summary: payload.summary};
+  }
+
+  async refreshSecretManagerStatus(): Promise<{
+    secretManager: SecretManagerHealthView;
+    summary: ApiSlotsSummaryResponse;
+  }> {
+    const resp = await fetch(`${this.baseUrl}/api/slots/secret-manager-status`);
+    const payload = (await resp.json().catch(() => ({}))) as {
+      error?: {message?: string};
+      secretManager?: SecretManagerHealthView;
+      summary?: ApiSlotsSummaryResponse;
+    };
+    if (!resp.ok || !payload.secretManager || !payload.summary) {
+      throw new Error(payload.error?.message || 'Gagal memeriksa status Google Secret Manager.');
+    }
+    return {secretManager: payload.secretManager, summary: payload.summary};
+  }
+
+  async updateFailoverPolicy(
+    safeFailoverEnabled: boolean
+  ): Promise<{summary: ApiSlotsSummaryResponse}> {
+    const resp = await fetch(`${this.baseUrl}/api/slots/failover-policy`, {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({safeFailoverEnabled}),
+    });
+    const payload = (await resp.json().catch(() => ({}))) as {
+      error?: {message?: string};
+      summary?: ApiSlotsSummaryResponse;
+    };
+    if (!resp.ok || !payload.summary) {
+      throw new Error(payload.error?.message || 'Gagal memperbarui kebijakan failover.');
+    }
+    return {summary: payload.summary};
+  }
+
   async resetSlot(slotId: ApiSlotId): Promise<{slot: ApiSlotPublicView; summary: ApiSlotsSummaryResponse}> {
     const resp = await fetch(`${this.baseUrl}/api/slots/${encodeURIComponent(slotId)}`, {
       method: 'DELETE',
@@ -531,7 +614,7 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
       summary?: ApiSlotsSummaryResponse;
     };
     if (!resp.ok || !payload.slot || !payload.summary) {
-      throw new Error(payload.error?.message || `Gagal mereset ${slotId}.`);
+      throw new Error(payload.error?.message || `Gagal menghapus ${slotId}.`);
     }
     return {slot: payload.slot, summary: payload.summary};
   }
@@ -1004,9 +1087,16 @@ export class MockMapsGateway implements RouteProviderGateway {
     this.placeLookupCount += 1;
 
     const qLower = params.query.toLowerCase();
-    const matched = KNOWN_JABODETABEK_ANCHORS.find((a) =>
-      a.keywords.some((kw) => qLower.includes(kw))
-    );
+    let matched: (typeof KNOWN_JABODETABEK_ANCHORS)[number] | undefined;
+    let bestKeywordLen = -1;
+    for (const anchor of KNOWN_JABODETABEK_ANCHORS) {
+      for (const kw of anchor.keywords) {
+        if (qLower.includes(kw) && kw.length > bestKeywordLen) {
+          bestKeywordLen = kw.length;
+          matched = anchor;
+        }
+      }
+    }
     const hash = deterministicHashInt(qLower);
     const now = new Date().toISOString();
 
@@ -1279,9 +1369,123 @@ interface CanonicalTransferAnchor {
   place: CanonicalPlace;
 }
 
+interface OriginAccessStationSpec {
+  id: string;
+  name: string;
+  address: string;
+  lat: number;
+  lng: number;
+  modes: CanonicalModeId[];
+}
+
+/**
+ * Curated Jabodetabek origin-side public transport access hubs (stations / haltes / terminals)
+ * used strictly when a respondent's ACCESS_FEEDER segment feeds a public transport MAIN_MODE leg.
+ */
+const JABODETABEK_ACCESS_HUBS: OriginAccessStationSpec[] = [
+  // KRL Commuter Line access stations
+  {id: 'krl_bogor', name: 'Stasiun KRL Bogor', address: 'Jl. Nyi Raja Permas, Kota Bogor', lat: -6.5955, lng: 106.7906, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
+  {id: 'krl_bojong_gede', name: 'Stasiun KRL Bojong Gede', address: 'Bojong Gede, Kabupaten Bogor', lat: -6.4932, lng: 106.7949, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
+  {id: 'krl_depok_baru', name: 'Stasiun KRL Depok Baru', address: 'Jl. Stasiun Depok Baru, Pancoran Mas, Kota Depok', lat: -6.3910, lng: 106.8217, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
+  {id: 'krl_ui', name: 'Stasiun KRL Universitas Indonesia', address: 'Beji, Kota Depok', lat: -6.3606, lng: 106.8318, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
+  {id: 'krl_pasar_minggu', name: 'Stasiun KRL Pasar Minggu', address: 'Pasar Minggu, Jakarta Selatan', lat: -6.2844, lng: 106.8444, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
+  {id: 'krl_bekasi_timur', name: 'Stasiun KRL Bekasi Timur', address: 'Bekasi Timur, Kota Bekasi', lat: -6.2452, lng: 107.0191, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
+  {id: 'krl_bekasi', name: 'Stasiun KRL Bekasi', address: 'Jl. Ir. H. Juanda, Bekasi Selatan, Kota Bekasi', lat: -6.2362, lng: 106.9994, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
+  {id: 'krl_cakung', name: 'Stasiun KRL Cakung', address: 'Cakung, Jakarta Timur', lat: -6.2194, lng: 106.9522, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
+  {id: 'krl_rawa_buntu', name: 'Stasiun KRL Rawa Buntu (BSD)', address: 'Serpong, Kota Tangerang Selatan', lat: -6.3144, lng: 106.6762, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
+  {id: 'krl_sudimara', name: 'Stasiun KRL Sudimara (Ciputat/Bintaro)', address: 'Ciputat, Kota Tangerang Selatan', lat: -6.2969, lng: 106.7128, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
+  {id: 'krl_tangerang', name: 'Stasiun KRL Tangerang', address: 'Sukarasa, Kota Tangerang', lat: -6.1766, lng: 106.6327, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
+  {id: 'krl_poris', name: 'Stasiun KRL Poris', address: 'Batuceper, Kota Tangerang', lat: -6.1704, lng: 106.6808, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
+  {id: 'krl_kalideres', name: 'Stasiun KRL Kalideres', address: 'Kalideres, Jakarta Barat', lat: -6.1653, lng: 106.7042, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
+  {id: 'krl_taman_kota', name: 'Stasiun KRL Taman Kota', address: 'Kembangan / Cengkareng, Jakarta Barat', lat: -6.1578, lng: 106.7564, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
+  {id: 'krl_tanjung_priok', name: 'Stasiun KRL Tanjung Priok', address: 'Tanjung Priok, Jakarta Utara', lat: -6.1107, lng: 106.8814, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
+  {id: 'krl_manggarai', name: 'Stasiun KRL Manggarai', address: 'Tebet, Jakarta Selatan', lat: -6.2099, lng: 106.8502, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
+
+  // MRT Jakarta access stations
+  {id: 'mrt_lebak_bulus', name: 'Stasiun MRT Lebak Bulus Grab', address: 'Cilandak, Jakarta Selatan', lat: -6.2894, lng: 106.7749, modes: ['MRT_JAKARTA', 'RAIL_GENERIC']},
+  {id: 'mrt_fatmawati', name: 'Stasiun MRT Fatmawati Indomaret', address: 'Cilandak, Jakarta Selatan', lat: -6.2925, lng: 106.7926, modes: ['MRT_JAKARTA']},
+  {id: 'mrt_blok_m', name: 'Stasiun MRT Blok M BCA', address: 'Kebayoran Baru, Jakarta Selatan', lat: -6.2444, lng: 106.7981, modes: ['MRT_JAKARTA']},
+  {id: 'mrt_senayan', name: 'Stasiun MRT Senayan Mastercard', address: 'Kebayoran Baru, Jakarta Selatan', lat: -6.2266, lng: 106.8025, modes: ['MRT_JAKARTA']},
+
+  // LRT Jabodebek & LRT Jakarta access stations
+  {id: 'lrt_jb_harjamukti', name: 'Stasiun LRT Jabodebek Harjamukti (Cibubur)', address: 'Cimanggis, Kota Depok', lat: -6.3736, lng: 106.8950, modes: ['LRT_JABODEBEK']},
+  {id: 'lrt_jb_jatimulya', name: 'Stasiun LRT Jabodebek Jatimulya (Bekasi Timur)', address: 'Tambun Selatan, Bekasi', lat: -6.2597, lng: 107.0189, modes: ['LRT_JABODEBEK']},
+  {id: 'lrt_jb_bekasi_barat', name: 'Stasiun LRT Jabodebek Bekasi Barat', address: 'Bekasi Selatan, Kota Bekasi', lat: -6.2535, lng: 106.9904, modes: ['LRT_JABODEBEK']},
+  {id: 'lrt_jb_cawang', name: 'Stasiun LRT Jabodebek Cawang', address: 'Kramat Jati, Jakarta Timur', lat: -6.2459, lng: 106.8712, modes: ['LRT_JABODEBEK']},
+  {id: 'lrt_jkt_pegangsaan_dua', name: 'Stasiun LRT Jakarta Pegangsaan Dua', address: 'Kelapa Gading, Jakarta Utara', lat: -6.1656, lng: 106.9143, modes: ['LRT_JAKARTA']},
+  {id: 'lrt_jkt_velodrome', name: 'Stasiun LRT Jakarta Velodrome', address: 'Pulo Gadung, Jakarta Timur', lat: -6.1927, lng: 106.8902, modes: ['LRT_JAKARTA']},
+
+  // TransJakarta / BRT & Bus access haltes
+  {id: 'tj_kalideres', name: 'Halte TransJakarta Kalideres', address: 'Jl. Daan Mogot, Kalideres, Jakarta Barat', lat: -6.1544, lng: 106.7056, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA', 'TRANSIT_GENERIC']},
+  {id: 'tj_rawa_buaya', name: 'Halte TransJakarta Rawa Buaya', address: 'Cengkareng, Jakarta Barat', lat: -6.1537, lng: 106.7279, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_puri_beta', name: 'Halte TransJakarta Puri Beta (Ciledug)', address: 'Larangan, Kota Tangerang', lat: -6.2292, lng: 106.7165, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_lebak_bulus', name: 'Halte TransJakarta Lebak Bulus', address: 'Cilandak, Jakarta Selatan', lat: -6.2896, lng: 106.7743, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'TRANSIT_GENERIC']},
+  {id: 'tj_blok_m', name: 'Terminal / Halte TransJakarta Blok M', address: 'Kebayoran Baru, Jakarta Selatan', lat: -6.2433, lng: 106.7997, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_depok_margonda', name: 'Halte TransJakarta / Terminal Depok Margonda', address: 'Pancoran Mas, Kota Depok', lat: -6.3924, lng: 106.8235, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA']},
+  {id: 'tj_bekasi_barat', name: 'Halte TransJakarta / Pool Bus Bekasi Barat', address: 'Bekasi Selatan, Kota Bekasi', lat: -6.2489, lng: 106.9922, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA']},
+  {id: 'tj_rawamangun', name: 'Halte TransJakarta Pemuda Rawamangun', address: 'Pulo Gadung, Jakarta Timur', lat: -6.1931, lng: 106.8890, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_kampung_rambutan', name: 'Terminal / Halte TransJakarta Kampung Rambutan', address: 'Ciracas, Jakarta Timur', lat: -6.3095, lng: 106.8824, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA']},
+  {id: 'tj_kelapa_gading', name: 'Halte TransJakarta Sunter Kelapa Gading', address: 'Kelapa Gading, Jakarta Utara', lat: -6.1536, lng: 106.8920, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_cawang', name: 'Halte TransJakarta Cawang Sentral', address: 'Jatinegara / Kramat Jati, Jakarta Timur', lat: -6.2504, lng: 106.8732, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_pluit', name: 'Halte TransJakarta Pluit', address: 'Penjaringan, Jakarta Utara', lat: -6.1157, lng: 106.7905, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
+  {id: 'tj_bsd_serpong', name: 'Halte TransJakarta / Terminal Intermoda BSD', address: 'Serpong, Kota Tangerang Selatan', lat: -6.3016, lng: 106.6435, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA']},
+];
+
+function selectNearestOriginAccessHub(params: {
+  origin: CanonicalPlace;
+  destination: CanonicalPlace;
+  targetTransitModeId: CanonicalModeId;
+  nowIso: string;
+  expIso: string;
+}): CanonicalTransferAnchor | null {
+  const {origin, destination, targetTransitModeId, nowIso, expIso} = params;
+  const candidates = JABODETABEK_ACCESS_HUBS.filter((h) => h.modes.includes(targetTransitModeId));
+  if (candidates.length === 0) return null;
+
+  const originToDest = computeGeodesicMeters(origin.lat, origin.lng, destination.lat, destination.lng);
+
+  let best: {spec: OriginAccessStationSpec; distFromOrigin: number} | null = null;
+  for (const spec of candidates) {
+    const distFromOrigin = computeGeodesicMeters(origin.lat, origin.lng, spec.lat, spec.lng);
+    const distToDest = computeGeodesicMeters(spec.lat, spec.lng, destination.lat, destination.lng);
+    // Avoid zero-distance self-loop (<= 200m from origin) and avoid jumping directly onto Trisakti (<= 250m from destination)
+    if (distFromOrigin <= 200 || distToDest <= 250) {
+      continue;
+    }
+    // An access feeder hub should be reasonably near the origin (<= 15 km) and not farther from origin than destination+3km
+    if (distFromOrigin > 15_000) {
+      continue;
+    }
+    if (originToDest > 3_000 && distFromOrigin > originToDest * 0.85) {
+      continue;
+    }
+    if (!best || distFromOrigin < best.distFromOrigin) {
+      best = {spec, distFromOrigin};
+    }
+  }
+
+  if (!best) return null;
+  return {
+    hubName: best.spec.name,
+    place: {
+      placeId: `hub_access_${best.spec.id}`,
+      displayName: best.spec.name,
+      formattedAddress: best.spec.address,
+      lat: best.spec.lat,
+      lng: best.spec.lng,
+      precision: 'PLACE_SPECIFIC',
+      source: 'ADMIN_REGISTRY_PENDING_API',
+      retrievedAt: nowIso,
+      expiresAt: expIso,
+    },
+  };
+}
+
 function selectVerifiedTransferHubForPair(
   fromSeg: ModeSegmentPlan,
   toSeg: ModeSegmentPlan,
+  currentOrigin: CanonicalPlace,
+  destination: CanonicalPlace,
   forceUnverified = false
 ): CanonicalTransferAnchor | null {
   if (forceUnverified) {
@@ -1291,6 +1495,22 @@ function selectVerifiedTransferHubForPair(
   const now = new Date().toISOString();
   const exp = computeCacheExpiryIso(now);
 
+  // 1. ACCESS_FEEDER -> PUBLIC TRANSIT: pick an origin-side station/halte near the respondent's origin
+  // (NEVER jump straight to Halte Grogol at the destination for a first-mile feeder leg!)
+  if (fromSeg.segmentRole === 'ACCESS_FEEDER' && toSeg.isTransit) {
+    const originAccessHub = selectNearestOriginAccessHub({
+      origin: currentOrigin,
+      destination,
+      targetTransitModeId: toSeg.canonicalModeId,
+      nowIso: now,
+      expIso: exp,
+    });
+    if (originAccessHub) {
+      return originAccessHub;
+    }
+  }
+
+  // 2. Inter-transit verified transfer hubs
   if (pair === 'KRL_COMMUTER->TRANSJAKARTA' || pair === 'TRANSJAKARTA->KRL_COMMUTER') {
     return {
       hubName: 'Stasiun Grogol / Halte Grogol 1-2 (Latumeten)',
@@ -1355,8 +1575,57 @@ function selectVerifiedTransferHubForPair(
       },
     };
   }
-  // Transit -> Last-mile road feeder (Ojol / Walk / Taksi) or First-mile feeder -> Transit
-  if (!fromSeg.isTransit || !toSeg.isTransit) {
+
+  // 3. PUBLIC TRANSIT -> EGRESS_MODE (destination-side station/halte near Universitas Trisakti)
+  if (fromSeg.isTransit && !toSeg.isTransit) {
+    if (fromSeg.canonicalModeId === 'MRT_JAKARTA') {
+      return {
+        hubName: 'Stasiun MRT Dukuh Atas BNI (Akses Egress Menuju Trisakti)',
+        place: {
+          placeId: 'hub_egress_mrt_dukuh_atas',
+          displayName: 'Stasiun MRT Dukuh Atas BNI',
+          formattedAddress: 'Jl. Jend. Sudirman, Dukuh Atas, Jakarta Pusat',
+          lat: -6.2008,
+          lng: 106.8228,
+          precision: 'PLACE_SPECIFIC',
+          source: 'ADMIN_REGISTRY_PENDING_API',
+          retrievedAt: now,
+          expiresAt: exp,
+        },
+      };
+    }
+    if (fromSeg.canonicalModeId === 'LRT_JABODEBEK') {
+      return {
+        hubName: 'Stasiun LRT Dukuh Atas (Akses Egress Menuju Trisakti)',
+        place: {
+          placeId: 'hub_egress_lrt_dukuh_atas',
+          displayName: 'Stasiun LRT Dukuh Atas',
+          formattedAddress: 'Setiabudi, Jakarta Selatan',
+          lat: -6.2046,
+          lng: 106.8256,
+          precision: 'PLACE_SPECIFIC',
+          source: 'ADMIN_REGISTRY_PENDING_API',
+          retrievedAt: now,
+          expiresAt: exp,
+        },
+      };
+    }
+    if (fromSeg.canonicalModeId === 'KRL_COMMUTER') {
+      return {
+        hubName: 'Stasiun KRL Grogol (Akses Kampus Trisakti)',
+        place: {
+          placeId: 'hub_egress_stasiun_grogol',
+          displayName: 'Stasiun KRL Grogol',
+          formattedAddress: 'Jl. Prof. Dr. Latumeten, Grogol, Jakarta Barat',
+          lat: -6.1618,
+          lng: 106.7894,
+          precision: 'PLACE_SPECIFIC',
+          source: 'ADMIN_REGISTRY_PENDING_API',
+          retrievedAt: now,
+          expiresAt: exp,
+        },
+      };
+    }
     return {
       hubName: 'Halte Grogol 1 / Stasiun Grogol (Akses Kampus Trisakti)',
       place: {
@@ -1365,6 +1634,24 @@ function selectVerifiedTransferHubForPair(
         formattedAddress: 'Jl. Kyai Tapa / Latumeten, Grogol, Jakarta Barat',
         lat: -6.1652,
         lng: 106.7897,
+        precision: 'PLACE_SPECIFIC',
+        source: 'ADMIN_REGISTRY_PENDING_API',
+        retrievedAt: now,
+        expiresAt: exp,
+      },
+    };
+  }
+
+  // Fallback for non-transit -> non-transit (e.g. Motor -> Jalan Kaki near campus parking)
+  if (!fromSeg.isTransit && !toSeg.isTransit) {
+    return {
+      hubName: 'Area Parkir / Drop-Off Grogol (Akses Kampus Trisakti)',
+      place: {
+        placeId: 'hub_grogol_trisakti_dropoff',
+        displayName: 'Area Drop-Off Grogol (Kyai Tapa)',
+        formattedAddress: 'Jl. Kyai Tapa, Grogol, Jakarta Barat',
+        lat: -6.1665,
+        lng: 106.7899,
         precision: 'PLACE_SPECIFIC',
         source: 'ADMIN_REGISTRY_PENDING_API',
         retrievedAt: now,
@@ -1433,7 +1720,13 @@ export async function executeMultimodalSequence(params: {
     let transferNote: string | null = null;
 
     if (nextSegPlan) {
-      const anchor = selectVerifiedTransferHubForPair(segPlan, nextSegPlan, forceUnverifiedTransfer);
+      const anchor = selectVerifiedTransferHubForPair(
+        segPlan,
+        nextSegPlan,
+        currentOrigin,
+        destination,
+        forceUnverifiedTransfer
+      );
       const transferCheck = verifyInterSegmentTransfer({
         fromModeId: segPlan.canonicalModeId,
         toModeId: nextSegPlan.canonicalModeId,
@@ -1461,6 +1754,8 @@ export async function executeMultimodalSequence(params: {
         segmentIndex: segPlan.segmentIndex,
         rawModeText: segPlan.rawSegmentText,
         canonicalModeId: segPlan.canonicalModeId,
+        segmentRole: segPlan.segmentRole,
+        serviceCategory: segPlan.serviceCategory,
         serviceId: segPlan.serviceId,
         serviceNameObserved: null,
         agencyNameObserved: null,
@@ -1497,6 +1792,8 @@ export async function executeMultimodalSequence(params: {
           segmentIndex: remPlan.segmentIndex,
           rawModeText: remPlan.rawSegmentText,
           canonicalModeId: remPlan.canonicalModeId,
+          segmentRole: remPlan.segmentRole,
+          serviceCategory: remPlan.serviceCategory,
           serviceId: remPlan.serviceId,
           serviceNameObserved: null,
           agencyNameObserved: null,
@@ -1528,7 +1825,11 @@ export async function executeMultimodalSequence(params: {
     // Reuse completed real segment on resume without re-calling provider
     const cachedSeg = existingMap.get(segPlan.segmentIndex);
     if (cachedSeg) {
-      builtSegments.push(cachedSeg);
+      builtSegments.push({
+        ...cachedSeg,
+        segmentRole: cachedSeg.segmentRole ?? segPlan.segmentRole,
+        serviceCategory: cachedSeg.serviceCategory ?? segPlan.serviceCategory,
+      });
       currentOrigin = segDest;
       continue;
     }
@@ -1539,6 +1840,8 @@ export async function executeMultimodalSequence(params: {
         segmentIndex: segPlan.segmentIndex,
         rawModeText: segPlan.rawSegmentText,
         canonicalModeId: segPlan.canonicalModeId,
+        segmentRole: segPlan.segmentRole,
+        serviceCategory: segPlan.serviceCategory,
         serviceId: segPlan.serviceId,
         serviceNameObserved: null,
         agencyNameObserved: null,
@@ -1572,6 +1875,8 @@ export async function executeMultimodalSequence(params: {
         segmentIndex: segPlan.segmentIndex,
         rawModeText: segPlan.rawSegmentText,
         canonicalModeId: segPlan.canonicalModeId,
+        segmentRole: segPlan.segmentRole,
+        serviceCategory: segPlan.serviceCategory,
         serviceId: segPlan.serviceId,
         serviceNameObserved: null,
         agencyNameObserved: null,
@@ -1656,6 +1961,8 @@ export async function executeMultimodalSequence(params: {
         segmentIndex: segPlan.segmentIndex,
         rawModeText: segPlan.rawSegmentText,
         canonicalModeId: segPlan.canonicalModeId,
+        segmentRole: segPlan.segmentRole,
+        serviceCategory: segPlan.serviceCategory,
         serviceId: segPlan.serviceId,
         serviceNameObserved: null,
         agencyNameObserved: null,
@@ -1681,9 +1988,9 @@ export async function executeMultimodalSequence(params: {
         errorMessage: `Provider tidak mengembalikan jarak jaringan untuk segmen ${segPlan.segmentIndex}.`,
       });
     } else {
-      // Strictly use true point-to-point segment distance (NO synthetic 0.68/0.18/0.14 percentage splitting!)
+      // Strictly use true point-to-point segment distance (NO synthetic percentage splitting, NO merging feeder into transit!)
       const segTotal = Math.round(chosen.totalDistanceMeters);
-      const segTransit = chosen.transitDistanceMeters ?? 0;
+      const segTransit = segPlan.isTransit ? (chosen.transitDistanceMeters ?? segTotal) : 0;
       const segWalk = chosen.walkingDistanceMeters ?? 0;
       const segDur = chosen.durationSeconds;
 
@@ -1691,6 +1998,8 @@ export async function executeMultimodalSequence(params: {
         segmentIndex: segPlan.segmentIndex,
         rawModeText: segPlan.rawSegmentText,
         canonicalModeId: segPlan.canonicalModeId,
+        segmentRole: segPlan.segmentRole,
+        serviceCategory: segPlan.serviceCategory,
         serviceId: segPlan.serviceId,
         serviceNameObserved: observedLine || segPlan.canonicalLabel,
         agencyNameObserved: observedAgency,
@@ -1742,9 +2051,12 @@ export async function executeMultimodalSequence(params: {
     ? builtSegments.reduce((acc, s) => acc + (s.durationSeconds || 0), 0)
     : null;
 
+  const mainSegmentPlan =
+    modePlan.segments.find((s) => s.segmentRole === 'MAIN_MODE') ?? modePlan.segments[0];
+
   const candidate: RouteCandidateInput = {
     candidateId: `cand_multimodal_${modePlan.segments.length}seg`,
-    providerTravelMode: modePlan.segments[0]?.providerTravelMode || 'TRANSIT',
+    providerTravelMode: mainSegmentPlan?.providerTravelMode || 'TRANSIT',
     totalDistanceMeters,
     transitDistanceMeters,
     walkingDistanceMeters,
