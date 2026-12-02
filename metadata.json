@@ -1,0 +1,6 @@
+{
+  "name": "Trisakti Route Lab",
+  "description": "Automated Google Maps Distance Calculator untuk menghitung jarak perjalanan responden menuju Universitas Trisakti Kampus A.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

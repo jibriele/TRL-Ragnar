@@ -1,0 +1,674 @@
+import 'dotenv/config';
+import express, {type Request, type Response} from 'express';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {
+  BackendSlotManager,
+  classifyGoogleMapsHttpError,
+  scrubServerSecretText,
+} from './src/server/slotManager';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const NODE_ENV = process.env.NODE_ENV || 'development';
+
+const ALLOWED_TRAVEL_MODES = new Set(['DRIVE', 'TWO_WHEELER', 'TRANSIT', 'WALK', 'BICYCLE']);
+const ALLOWED_MATRIX_MODES = new Set(['DRIVE', 'TWO_WHEELER', 'WALK']);
+
+function isValidLatLng(lat: unknown, lng: unknown): boolean {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180
+  );
+}
+
+function buildApiWaypoint(input: {placeId?: string; lat?: number; lng?: number}): Record<string, unknown> | null {
+  if (input.placeId && typeof input.placeId === 'string' && /^ChIJ[A-Za-z0-9_-]{8,}$/.test(input.placeId)) {
+    return {placeId: input.placeId};
+  }
+  if (isValidLatLng(input.lat, input.lng)) {
+    return {
+      location: {
+        latLng: {
+          latitude: input.lat,
+          longitude: input.lng,
+        },
+      },
+    };
+  }
+  return null;
+}
+
+export async function createApp(slotManager = new BackendSlotManager()): Promise<express.Express> {
+  const app = express();
+  app.use(express.json({limit: '1mb'}));
+
+  // Health & active slot readiness check (0 external Google Maps calls)
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const summary = slotManager.getSummary();
+    const activeSlot = summary.slots.find((s) => s.slotId === summary.activeSlotId) || summary.slots[0];
+    const hasKey = Boolean(activeSlot?.isConfigured);
+    const liveVerified = Boolean(
+      activeSlot?.isConfigured &&
+        activeSlot.placesProbe.state === 'OK' &&
+        activeSlot.routesProbe.state === 'OK'
+    );
+
+    res.json({
+      ok: true,
+      proxyConfigured: hasKey,
+      liveVerified,
+      activeSlotId: activeSlot.slotId,
+      activeSlotAlias: activeSlot.alias,
+      projectLabel: activeSlot.projectLabel || activeSlot.alias,
+      maskedKeyHint: activeSlot.maskedKeyHint,
+      slotStatus: activeSlot.status,
+      placesApiState: activeSlot.placesProbe.state,
+      routesApiState: activeSlot.routesProbe.state,
+      filledSlots: summary.filledCount,
+      standbySlots: summary.standbyCount,
+      totals: summary.totals,
+      message: hasKey
+        ? liveVerified
+          ? `Slot aktif "${activeSlot.alias}" (${activeSlot.maskedKeyHint}) terverifikasi siap (Places API & Routes API OK).`
+          : `Secret terdeteksi pada "${activeSlot.alias}" (${activeSlot.maskedKeyHint}). Jalankan "Uji Koneksi" di Pengaturan untuk memverifikasi Places API & Routes API sebelum mode LIVE.`
+        : 'Belum ada Google Maps API key pada secret server (GOOGLE_MAPS_API_KEY / GOOGLE_MAPS_API_KEY_SLOT_01..10). Tombol LIVE dinonaktifkan secara aman; gunakan Mode Simulasi Dry-Run (0 API Call) atau atur secret backend.',
+    });
+  });
+
+  // 10-Slot API Key Manager — Non-secret public summary (NEVER exposes raw keys)
+  app.get('/api/slots', (_req: Request, res: Response) => {
+    res.json(slotManager.getSummary());
+  });
+
+  // Update slot non-secret metadata (alias, projectLabel, priority)
+  app.put('/api/slots/:slotId', (req: Request, res: Response) => {
+    const {slotId} = req.params;
+    if (!slotManager.isValidSlotId(slotId)) {
+      res.status(400).json({
+        error: {code: 'INVALID_REQUEST', message: 'Slot ID tidak valid (harus SLOT_01 s.d. SLOT_10).'},
+      });
+      return;
+    }
+
+    try {
+      const updated = slotManager.updateSlotMetadata(slotId, {
+        alias: typeof req.body?.alias === 'string' ? req.body.alias : undefined,
+        projectLabel: typeof req.body?.projectLabel === 'string' ? req.body.projectLabel : undefined,
+        priority: typeof req.body?.priority === 'number' ? req.body.priority : undefined,
+      });
+      res.json({slot: updated, summary: slotManager.getSummary()});
+    } catch (err) {
+      res.status(400).json({
+        error: {
+          code: 'INVALID_REQUEST',
+          message: scrubServerSecretText(err instanceof Error ? err.message : 'Gagal memperbarui slot.'),
+        },
+      });
+    }
+  });
+
+  // Activate a slot as primary connection (preserves all client caches & checkpoints)
+  app.post('/api/slots/:slotId/activate', (req: Request, res: Response) => {
+    const {slotId} = req.params;
+    if (!slotManager.isValidSlotId(slotId)) {
+      res.status(400).json({
+        error: {code: 'INVALID_REQUEST', message: 'Slot ID tidak valid.'},
+      });
+      return;
+    }
+    const result = slotManager.activateSlot(slotId, {
+      reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      resumedJobCount: typeof req.body?.resumedJobCount === 'number' ? req.body.resumedJobCount : 0,
+      preservedCompletedCount:
+        typeof req.body?.preservedCompletedCount === 'number' ? req.body.preservedCompletedCount : 0,
+    });
+    res.json({
+      activeSlot: result.activeSlot,
+      auditRecord: result.auditRecord,
+      summary: slotManager.getSummary(),
+    });
+  });
+
+  // Minimal live connection test for a single slot (Places API New & Routes API v2 separately)
+  app.post('/api/slots/:slotId/test', async (req: Request, res: Response) => {
+    const {slotId} = req.params;
+    if (!slotManager.isValidSlotId(slotId)) {
+      res.status(400).json({
+        error: {code: 'INVALID_REQUEST', message: 'Slot ID tidak valid.'},
+      });
+      return;
+    }
+    try {
+      const tested = await slotManager.testSlotConnection(slotId);
+      res.json({slot: tested, summary: slotManager.getSummary()});
+    } catch (err) {
+      res.status(500).json({
+        error: {
+          code: 'UNKNOWN_PROVIDER_ERROR',
+          message: scrubServerSecretText(err instanceof Error ? err.message : 'Gagal menguji koneksi slot.'),
+        },
+      });
+    }
+  });
+
+  // Reset slot metadata & status (with UI confirmation)
+  app.delete('/api/slots/:slotId', (req: Request, res: Response) => {
+    const {slotId} = req.params;
+    if (!slotManager.isValidSlotId(slotId)) {
+      res.status(400).json({
+        error: {code: 'INVALID_REQUEST', message: 'Slot ID tidak valid.'},
+      });
+      return;
+    }
+    const reset = slotManager.resetSlot(slotId);
+    res.json({slot: reset, summary: slotManager.getSummary()});
+  });
+
+  // Physical backend request ledger (for honest LOG_API Excel export — zero secrets)
+  app.get('/api/logs', (_req: Request, res: Response) => {
+    const summary = slotManager.getSummary();
+    res.json({
+      totals: summary.totals,
+      logs: slotManager.getPhysicalLogs(),
+      switchAuditLog: summary.switchAuditLog,
+    });
+  });
+
+  // Google Places API (New): Text Search with minimal FieldMask
+  app.post('/api/maps/places-search', async (req: Request, res: Response) => {
+    const {slotId, slot, apiKey} = slotManager.getActiveSlotRawKey();
+    const routeGroupId = typeof req.body?.routeGroupId === 'string' ? req.body.routeGroupId.slice(0, 40) : null;
+
+    if (!apiKey) {
+      res.status(401).json({
+        error: {
+          code: 'KEY_INVALID',
+          message: `Secret server ${slot.envVarName}${slot.fallbackEnvVarName ? ` / ${slot.fallbackEnvVarName}` : ''} belum terkonfigurasi untuk slot aktif "${slot.alias}".`,
+        },
+      });
+      return;
+    }
+
+    const textQuery = typeof req.body?.textQuery === 'string' ? req.body.textQuery.trim() : '';
+    if (!textQuery || textQuery.length > 260) {
+      res.status(400).json({
+        error: {
+          code: 'INVALID_REQUEST',
+          message: 'Parameter textQuery wajib diisi (maksimal 260 karakter).',
+        },
+      });
+      return;
+    }
+
+    const startedAt = Date.now();
+    try {
+      const upstream = await fetch('https://places.googleapis.com/v1/places:searchText', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': apiKey,
+          'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.location',
+        },
+        body: JSON.stringify({
+          textQuery,
+          languageCode: 'id',
+          regionCode: 'ID',
+          maxResultCount: 1,
+        }),
+      });
+      const durationMs = Date.now() - startedAt;
+
+      const data = (await upstream.json().catch(() => ({}))) as {
+        error?: {status?: string; message?: string};
+        places?: Array<{
+          id?: string;
+          displayName?: {text?: string};
+          formattedAddress?: string;
+          location?: {latitude?: number; longitude?: number};
+        }>;
+      };
+
+      if (!upstream.ok) {
+        const cls = classifyGoogleMapsHttpError({
+          httpStatus: upstream.status,
+          statusCode: data.error?.status,
+          message: data.error?.message,
+        });
+        if (cls.pauseQueueImmediately) {
+          slotManager.recordSlotError(slotId, cls.category, data.error?.message || cls.userGuidance);
+        }
+        const logRec = slotManager.recordPhysicalLog({
+          routeGroupId,
+          segmentId: null,
+          slotId,
+          slotAlias: slot.alias,
+          projectLabel: slot.projectLabel,
+          service: 'PLACES_API_NEW',
+          operation: 'places:searchText',
+          cacheOutcome: 'MISS',
+          retryCount: 0,
+          durationMs,
+          httpStatus: upstream.status,
+          providerErrorCode: cls.category,
+          actuallySentToGoogle: true,
+          physicalRequestCount: 1,
+          note: cls.userGuidance,
+        });
+        res.status(upstream.status).json({
+          error: {
+            code: cls.category,
+            message: scrubServerSecretText(data.error?.message || cls.userGuidance),
+            guidance: cls.userGuidance,
+            correlationId: logRec.correlationId,
+          },
+        });
+        return;
+      }
+
+      const logRec = slotManager.recordPhysicalLog({
+        routeGroupId,
+        segmentId: null,
+        slotId,
+        slotAlias: slot.alias,
+        projectLabel: slot.projectLabel,
+        service: 'PLACES_API_NEW',
+        operation: 'places:searchText',
+        cacheOutcome: 'MISS',
+        retryCount: 0,
+        durationMs,
+        httpStatus: upstream.status,
+        providerErrorCode: null,
+        actuallySentToGoogle: true,
+        physicalRequestCount: 1,
+        note: `Places search sukses (${data.places?.length || 0} kandidat).`,
+      });
+
+      const top = data.places?.[0];
+      if (!top || !top.location || typeof top.location.latitude !== 'number' || typeof top.location.longitude !== 'number') {
+        res.json({place: null, correlationId: logRec.correlationId});
+        return;
+      }
+
+      res.json({
+        correlationId: logRec.correlationId,
+        slotId,
+        slotAlias: slot.alias,
+        place: {
+          id: top.id || '',
+          displayName: top.displayName?.text || textQuery,
+          formattedAddress: top.formattedAddress || textQuery,
+          lat: top.location.latitude,
+          lng: top.location.longitude,
+        },
+      });
+    } catch (err) {
+      const durationMs = Date.now() - startedAt;
+      slotManager.recordPhysicalLog({
+        routeGroupId,
+        segmentId: null,
+        slotId,
+        slotAlias: slot.alias,
+        projectLabel: slot.projectLabel,
+        service: 'PLACES_API_NEW',
+        operation: 'places:searchText',
+        cacheOutcome: 'MISS',
+        retryCount: 0,
+        durationMs,
+        httpStatus: 504,
+        providerErrorCode: 'NETWORK_TEMPORARY_ERROR',
+        actuallySentToGoogle: true,
+        physicalRequestCount: 1,
+        note: 'Timeout jaringan saat menghubungi Places API.',
+      });
+      res.status(504).json({
+        error: {
+          code: 'NETWORK_TEMPORARY_ERROR',
+          message: scrubServerSecretText(err instanceof Error ? err.message : 'Upstream Places API failed.'),
+        },
+      });
+    }
+  });
+
+  // Google Routes API v2: computeRoutes with computeAlternativeRoutes & minimal FieldMask
+  app.post('/api/maps/compute-routes', async (req: Request, res: Response) => {
+    const {slotId, slot, apiKey} = slotManager.getActiveSlotRawKey();
+    const routeGroupId = typeof req.body?.routeGroupId === 'string' ? req.body.routeGroupId.slice(0, 40) : null;
+    const segmentId = typeof req.body?.segmentId === 'string' ? req.body.segmentId.slice(0, 40) : null;
+
+    if (!apiKey) {
+      res.status(401).json({
+        error: {
+          code: 'KEY_INVALID',
+          message: `Secret server ${slot.envVarName}${slot.fallbackEnvVarName ? ` / ${slot.fallbackEnvVarName}` : ''} belum terkonfigurasi untuk slot aktif "${slot.alias}".`,
+        },
+      });
+      return;
+    }
+
+    const originWp = buildApiWaypoint(req.body?.origin || {});
+    const destWp = buildApiWaypoint(req.body?.destination || {});
+    const travelMode = typeof req.body?.travelMode === 'string' ? req.body.travelMode : '';
+
+    if (!originWp || !destWp || !ALLOWED_TRAVEL_MODES.has(travelMode)) {
+      res.status(400).json({
+        error: {
+          code: 'INVALID_REQUEST',
+          message: 'Origin, destination, atau travelMode tidak valid.',
+        },
+      });
+      return;
+    }
+
+    const body: Record<string, unknown> = {
+      origin: originWp,
+      destination: destWp,
+      travelMode,
+      computeAlternativeRoutes: true,
+      languageCode: 'id',
+      units: 'METRIC',
+    };
+
+    if (travelMode === 'DRIVE' || travelMode === 'TWO_WHEELER') {
+      body.requestedReferenceRoutes = ['SHORTER_DISTANCE'];
+    }
+
+    if (travelMode === 'TRANSIT' && typeof req.body?.departureTimeIso === 'string') {
+      const parsedMs = Date.parse(req.body.departureTimeIso);
+      if (Number.isFinite(parsedMs) && parsedMs > Date.now()) {
+        body.departureTime = new Date(parsedMs).toISOString();
+      }
+    }
+
+    const fieldMask = [
+      'routes.distanceMeters',
+      'routes.duration',
+      'routes.legs.distanceMeters',
+      'routes.legs.duration',
+      'routes.legs.steps.distanceMeters',
+      'routes.legs.steps.staticDuration',
+      'routes.legs.steps.travelMode',
+      'routes.legs.steps.transitDetails.stopDetails',
+      'routes.legs.steps.transitDetails.transitLine',
+    ].join(',');
+
+    const startedAt = Date.now();
+    try {
+      const upstream = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': apiKey,
+          'X-Goog-FieldMask': fieldMask,
+        },
+        body: JSON.stringify(body),
+      });
+      const durationMs = Date.now() - startedAt;
+
+      const data = (await upstream.json().catch(() => ({}))) as {
+        error?: {status?: string; message?: string};
+        routes?: unknown[];
+      };
+
+      if (!upstream.ok) {
+        const cls = classifyGoogleMapsHttpError({
+          httpStatus: upstream.status,
+          statusCode: data.error?.status,
+          message: data.error?.message,
+        });
+        if (cls.pauseQueueImmediately) {
+          slotManager.recordSlotError(slotId, cls.category, data.error?.message || cls.userGuidance);
+        }
+        const logRec = slotManager.recordPhysicalLog({
+          routeGroupId,
+          segmentId,
+          slotId,
+          slotAlias: slot.alias,
+          projectLabel: slot.projectLabel,
+          service: 'ROUTES_API_V2',
+          operation: `computeRoutes:${travelMode}`,
+          cacheOutcome: 'MISS',
+          retryCount: 0,
+          durationMs,
+          httpStatus: upstream.status,
+          providerErrorCode: cls.category,
+          actuallySentToGoogle: true,
+          physicalRequestCount: 1,
+          note: cls.userGuidance,
+        });
+        res.status(upstream.status).json({
+          error: {
+            code: cls.category,
+            message: scrubServerSecretText(data.error?.message || cls.userGuidance),
+            guidance: cls.userGuidance,
+            correlationId: logRec.correlationId,
+          },
+        });
+        return;
+      }
+
+      const logRec = slotManager.recordPhysicalLog({
+        routeGroupId,
+        segmentId,
+        slotId,
+        slotAlias: slot.alias,
+        projectLabel: slot.projectLabel,
+        service: 'ROUTES_API_V2',
+        operation: `computeRoutes:${travelMode}`,
+        cacheOutcome: 'MISS',
+        retryCount: 0,
+        durationMs,
+        httpStatus: upstream.status,
+        providerErrorCode: null,
+        actuallySentToGoogle: true,
+        physicalRequestCount: 1,
+        note: `Routes API sukses (${data.routes?.length || 0} kandidat).`,
+      });
+
+      res.json({
+        correlationId: logRec.correlationId,
+        slotId,
+        slotAlias: slot.alias,
+        routes: data.routes || [],
+      });
+    } catch (err) {
+      const durationMs = Date.now() - startedAt;
+      slotManager.recordPhysicalLog({
+        routeGroupId,
+        segmentId,
+        slotId,
+        slotAlias: slot.alias,
+        projectLabel: slot.projectLabel,
+        service: 'ROUTES_API_V2',
+        operation: `computeRoutes:${travelMode}`,
+        cacheOutcome: 'MISS',
+        retryCount: 0,
+        durationMs,
+        httpStatus: 504,
+        providerErrorCode: 'NETWORK_TEMPORARY_ERROR',
+        actuallySentToGoogle: true,
+        physicalRequestCount: 1,
+        note: 'Timeout jaringan saat menghubungi Routes API.',
+      });
+      res.status(504).json({
+        error: {
+          code: 'NETWORK_TEMPORARY_ERROR',
+          message: scrubServerSecretText(err instanceof Error ? err.message : 'Upstream Routes API failed.'),
+        },
+      });
+    }
+  });
+
+  // Google Routes API v2: computeRouteMatrix (strictly non-transit, max 25 origins x 1 destination)
+  app.post('/api/maps/compute-matrix', async (req: Request, res: Response) => {
+    const {slotId, slot, apiKey} = slotManager.getActiveSlotRawKey();
+    if (!apiKey) {
+      res.status(401).json({
+        error: {
+          code: 'KEY_INVALID',
+          message: `Secret server ${slot.envVarName} belum terkonfigurasi untuk slot aktif "${slot.alias}".`,
+        },
+      });
+      return;
+    }
+
+    const originsRaw = Array.isArray(req.body?.origins) ? req.body.origins : [];
+    const destWp = buildApiWaypoint(req.body?.destination || {});
+    const travelMode = typeof req.body?.travelMode === 'string' ? req.body.travelMode : '';
+
+    if (
+      originsRaw.length === 0 ||
+      originsRaw.length > 25 ||
+      !destWp ||
+      !ALLOWED_MATRIX_MODES.has(travelMode)
+    ) {
+      res.status(400).json({
+        error: {
+          code: 'INVALID_REQUEST',
+          message: 'Matrix hanya mendukung 1..25 origins, 1 destination, dan moda DRIVE/TWO_WHEELER/WALK.',
+        },
+      });
+      return;
+    }
+
+    const origins = originsRaw
+      .map((o: {placeId?: string; lat?: number; lng?: number}) => buildApiWaypoint(o))
+      .filter(Boolean)
+      .map((waypoint: Record<string, unknown>) => ({waypoint}));
+
+    if (origins.length !== originsRaw.length) {
+      res.status(400).json({
+        error: {code: 'INVALID_REQUEST', message: 'Sebagian koordinat origin tidak valid.'},
+      });
+      return;
+    }
+
+    const startedAt = Date.now();
+    try {
+      const upstream = await fetch(
+        'https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': apiKey,
+            'X-Goog-FieldMask': 'originIndex,destinationIndex,status,condition,distanceMeters,duration',
+          },
+          body: JSON.stringify({
+            origins,
+            destinations: [{waypoint: destWp}],
+            travelMode,
+          }),
+        }
+      );
+      const durationMs = Date.now() - startedAt;
+
+      const data = (await upstream.json().catch(() => ([]))) as unknown;
+      if (!upstream.ok) {
+        const errObj = Array.isArray(data)
+          ? data[0]?.error
+          : (data as {error?: {status?: string; message?: string}})?.error;
+        const cls = classifyGoogleMapsHttpError({
+          httpStatus: upstream.status,
+          statusCode: errObj?.status,
+          message: errObj?.message,
+        });
+        if (cls.pauseQueueImmediately) {
+          slotManager.recordSlotError(slotId, cls.category, errObj?.message || cls.userGuidance);
+        }
+        slotManager.recordPhysicalLog({
+          routeGroupId: null,
+          segmentId: null,
+          slotId,
+          slotAlias: slot.alias,
+          projectLabel: slot.projectLabel,
+          service: 'ROUTE_MATRIX_V2',
+          operation: `computeRouteMatrix:${travelMode}(${origins.length})`,
+          cacheOutcome: 'MISS',
+          retryCount: 0,
+          durationMs,
+          httpStatus: upstream.status,
+          providerErrorCode: cls.category,
+          actuallySentToGoogle: true,
+          physicalRequestCount: 1,
+          note: cls.userGuidance,
+        });
+        res.status(upstream.status).json({
+          error: {
+            code: cls.category,
+            message: scrubServerSecretText(errObj?.message || cls.userGuidance),
+          },
+        });
+        return;
+      }
+
+      slotManager.recordPhysicalLog({
+        routeGroupId: null,
+        segmentId: null,
+        slotId,
+        slotAlias: slot.alias,
+        projectLabel: slot.projectLabel,
+        service: 'ROUTE_MATRIX_V2',
+        operation: `computeRouteMatrix:${travelMode}(${origins.length})`,
+        cacheOutcome: 'MISS',
+        retryCount: 0,
+        durationMs,
+        httpStatus: upstream.status,
+        providerErrorCode: null,
+        actuallySentToGoogle: true,
+        physicalRequestCount: 1,
+        note: `Route Matrix sukses (${origins.length} billable elements).`,
+      });
+
+      res.json({elements: Array.isArray(data) ? data : []});
+    } catch (err) {
+      res.status(504).json({
+        error: {
+          code: 'NETWORK_TEMPORARY_ERROR',
+          message: scrubServerSecretText(err instanceof Error ? err.message : 'Upstream Route Matrix failed.'),
+        },
+      });
+    }
+  });
+
+  if (NODE_ENV !== 'production') {
+    const {createServer: createViteServer} = await import('vite');
+    const vite = await createViteServer({
+      server: {middlewareMode: true},
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  return app;
+}
+
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectRun) {
+  createApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`Trisakti Route Lab server listening on http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', scrubServerSecretText(String(err)));
+      process.exit(1);
+    });
+}

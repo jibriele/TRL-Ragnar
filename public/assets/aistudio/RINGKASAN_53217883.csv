@@ -1,0 +1,13 @@
+RINGKASAN MASTER DATA,JUMLAH
+Responden valid,793
+Kelompok rute unik,485
+Lokasi lengkap kecamatan/kota,533
+Lokasi dipetakan dari kelurahan/kawasan,57
+Lokasi hanya kota/kabupaten,180
+Lokasi tidak spesifik/perlu klarifikasi,23
+Detail moda pergi kosong; fallback ke moda utama,56
+Kecamatan unik non-kosong,100
+Lokasi pencarian unik,132
+Catatan,Kelompok rute lebih sedikit daripada 793 karena responden dengan lokasi dan urutan moda pergi yang sama digabung.
+Catatan metodologi,Lokasi kota saja dan lokasi tidak spesifik tidak boleh otomatis diberi jarak tanpa persetujuan/klarifikasi.
+KRL/transit,"Jarak rel harus dipisahkan dari akses/egress jalan; jika Google Maps tidak menampilkan km, tandai tidak tersedia."

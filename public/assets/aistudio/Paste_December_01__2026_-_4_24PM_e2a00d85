@@ -1,0 +1,798 @@
+COMMAND PATCH FULL — TRISAKTI ROUTE LAB
+Versi instruksi: 1.0
+Tujuan: perbaiki aplikasi routing yang sudah ada sampai benar-benar konsisten, teruji, dan siap dipakai.
+
+======================================================================
+A. PERINTAH UTAMA
+======================================================================
+
+Bertindak sebagai Senior Full-Stack Engineer, GIS/Transit Routing Engineer,
+dan Data Engineer. Kerjakan PATCH LANGSUNG pada project yang saya lampirkan.
+Jangan hanya memberi analisis, rencana, contoh kode, atau daftar saran.
+Saya meminta implementasi nyata: baca seluruh source code yang relevan,
+ubah file yang diperlukan, jalankan pemeriksaan, perbaiki error, lalu
+hasilkan ZIP project final yang bisa saya import kembali ke Google AI Studio.
+
+Jangan membuat aplikasi baru dari nol. Pertahankan UI, tab, peta, tabel,
+dashboard, audit, checkpoint, backup/restore, log, dan fitur yang sudah
+berjalan. Fokus utama adalah membenahi logika import master data,
+determinasi moda, routing multimoda, pemilihan titik asal, hasil Excel,
+efisiensi API, dan rotasi API key.
+
+Jangan menyatakan "fully patched", "lulus", atau "berhasil" jika implementasi,
+typecheck, test, atau build belum benar-benar selesai dijalankan.
+
+======================================================================
+B. FILE SUMBER YANG WAJIB DIPAKAI
+======================================================================
+
+Gunakan file berikut sebagai sumber kerja:
+
+1. trisakti-route-lab-v2-patched(2).zip
+   -> SOURCE CODE aplikasi yang harus dipatch. Pertahankan struktur dan UI.
+
+2. Master_Data_Survei_Transportasi_Trisakti(8).xlsx
+   -> Master data responden. Sheet utama: Master_Data_Gabungan.
+
+3. Trisakti_Route_Lab_FULL_BACKUP_2026-11-30 (2)(2).json
+   -> Backup workspace aplikasi: route groups, responden, hasil routing,
+      cache, log, checkpoint, dan status.
+
+4. Trisakti_Route_Lab_HASIL (2)(6).xlsx
+   -> Hasil Excel lama untuk audit perbandingan dan identifikasi hasil
+      routing yang salah/tidak sesuai dengan moda survei.
+
+Jangan mengubah file asli yang diunggah. Buat salinan kerja dan checkpoint
+sebelum migrasi data. Jangan menghapus hasil lama tanpa menyimpan jejaknya.
+
+Source project saat ini adalah React + TypeScript + Vite. Periksa terutama:
+- src/App.tsx
+- src/types/routing.ts
+- src/utils/modeMapper.ts
+- src/utils/routeEngine.ts
+- src/utils/multiLegService.ts
+- src/utils/csvService.ts
+- src/utils/excelService.ts
+- src/utils/bulkVerificationEngine.ts
+- src/services/googleMapsService.ts
+- src/components/ApiMigrationCenter.tsx
+- src/components/RouteTable.tsx
+- src/components/RouteInspectorDrawer.tsx
+- src/components/MultiLegRoutingPanel.tsx
+- src/utils/backupService.ts
+- README.md
+- BUILD_STATUS.md
+- MIGRASI_API_AI_STUDIO.md
+
+Jangan mengubah API key yang sudah ada menjadi string hard-coded. Jangan
+menaruh API key, email, nama, NIM/NIK, atau data pribadi responden ke log,
+backup, contoh kode, atau hasil ekspor baru.
+
+======================================================================
+C. TEMUAN DATA NYATA YANG WAJIB DIJADIKAN REGRESSION CASE
+======================================================================
+
+Periksa kasus R0083 / M-197 secara khusus. Jangan salah membaca datanya.
+
+Pada Master_Data_Gabungan, M-197 memiliki:
+- Lokasi_Asal_Mentah: Kabupaten Bekasi
+- Kota_Kabupaten_Teridentifikasi: Kabupaten Bekasi
+- Status_Kelengkapan_Lokasi: Hanya Kota/Kabupaten
+- Moda_Utama_Terstandar: Jalan Kaki / Sepeda
+- Moda_Detail_Pergi_1: Jalan Kaki
+- Moda_Transit_Pergi_2_sd_5: KRL Commuter Line
+- Moda_Detail_Pulang_1: Jalan Kaki
+- Pola perjalanan pergi: Jalan Kaki -> KRL Commuter Line
+
+Artinya, perjalanan pergi responden ini adalah akses jalan kaki lalu KRL.
+Jangan mengubahnya menjadi mobil, bus, atau satu moda representatif.
+
+Di backup dan hasil Excel lama, R0083 memiliki titik proksi Gedung Bupati
+Bekasi dan hasil 94,75 km. DETAIL_SEGMEN menunjukkan rute lama memasukkan
+dua layanan bus/shuttle (Arnes Shuttle dari Deltamas ke Karawang Bus Agent
+dan Lintas Shuttle di Karawang) selain segmen kereta. Padahal moda transit
+yang tercatat pada master adalah KRL. Hasil lama ini harus ditandai sebagai
+HASIL LAMA YANG PERLU AUDIT/MODE MISMATCH, bukan dianggap bukti rute KRL
+yang sudah benar. Simpan hasil lama untuk audit, lalu masukkan ke antrean
+hitung ulang sesuai aturan KRL-only. Jangan menghapus bukti historis.
+
+Catatan: R0083 bukan contoh responden yang memilih mobil pribadi. Jika ada
+responden lain yang memilih mobil pribadi secara eksplisit, buat regression
+test terpisah agar pilihan mobil tidak pernah berubah menjadi TRANSIT.
+
+======================================================================
+D. PRINSIP PALING PENTING: JANGAN PERNAH MENGUBAH PILIHAN RESPONDEN
+======================================================================
+
+Pisahkan secara tegas:
+
+1. DATA SURVEI ASLI
+   Nilai mentah dari Master_Data_Gabungan. Read-only/immutable setelah
+   diimpor. Tidak boleh ditimpa oleh hasil routing.
+
+2. DETERMINASI MODA
+   Interpretasi mesin atas pilihan responden. Harus menyimpan alasan,
+   tingkat keyakinan, sumber kolom, dan apakah eksplisit atau inferensi.
+
+3. RENCANA RUTE
+   Urutan segmen aktual yang akan dihitung oleh Google Maps API.
+
+4. HASIL ROUTING
+   Jarak, durasi, stasiun/halte, layanan aktual, jenis kendaraan aktual,
+   dan status validasi dari Google Maps.
+
+Jangan pernah menimpa Moda_Utama_Terstandar, Moda_Detail_Pergi_1,
+Moda_Transit_Pergi_2_sd_5, Pola_Moda_Terekam, atau rawRow dengan nilai
+travelMode Google seperti DRIVE, TRANSIT, atau TWO_WHEELER.
+
+Jika responden memilih mobil pribadi secara eksplisit, hasil routing harus
+tetap menggunakan mobil/DRIVE. Jangan mengubahnya menjadi transportasi umum
+hanya karena Google Maps menemukan rute transit yang lebih cepat.
+
+Jika responden memilih motor pribadi secara eksplisit, tetap motor.
+Jika memilih taksi secara eksplisit, tetap taksi/mobil.
+Jika memilih Ojol/ride-hailing motor, tetap kategori Ojol/motor.
+Jika memilih KRL, MRT, LRT, TransJakarta, Mikrotrans, JakLingko, atau angkot,
+gunakan jaringan dan jenis layanan yang sesuai dengan pilihan itu.
+
+Moda utama yang bersifat umum seperti "Transportasi Umum Massal",
+"Jalan Kaki / Sepeda", "Kendaraan Pribadi", atau "Kombinasi Multi-Moda"
+tidak boleh mengalahkan detail moda pergi yang lebih spesifik.
+
+Untuk urutan perjalanan, gunakan data PERGI saja:
+- Moda_Detail_Pergi_1 sebagai moda/segmen awal.
+- Moda_Transit_Pergi_2_sd_5 sebagai moda lanjutan sesuai urutannya.
+- Pola_Moda_Terekam sebagai pemeriksaan silang/fallback bila kolom detail
+  tidak lengkap.
+- Moda_Utama_Terstandar sebagai fallback bila detail pergi benar-benar kosong
+  atau untuk memeriksa konsistensi.
+- Jangan gunakan Moda_Detail_Pulang_1 untuk menghitung perjalanan pergi.
+
+Jika kolom spesifik dan pola perjalanan saling bertentangan, jangan diam-diam
+mengganti pilihan responden. Simpan semua nilai asli, buat flag konflik data,
+gunakan urutan detail pergi yang paling eksplisit sebagai dasar rencana,
+dan tampilkan alasan determinasi di audit.
+
+======================================================================
+E. ENGINE DETERMINASI MODA YANG HARUS DIBANGUN
+======================================================================
+
+Ganti konsep "satu moda representatif untuk seluruh perjalanan" dengan
+"ordered multimodal journey plan".
+
+Setiap rute harus memiliki struktur hasil determinasi yang jelas, minimal:
+- surveyModeRaw: nilai asli seluruh kolom moda.
+- modeDecision: EXPLICIT / INFERRED / PARTIAL / CONFLICT / UNRESOLVED.
+- modeDecisionReason: alasan keputusan.
+- modeDecisionSource: kolom sumber yang dipakai.
+- orderedSegments: daftar moda berurutan.
+- segmentIndex: urutan segmen.
+- surveyModeText: label asli segmen.
+- vehicleClass: kelas kendaraan/layanan yang spesifik.
+- googleTravelMode: mode teknis Google Routes API.
+- allowedTransitModes: batas moda transit yang diperbolehkan.
+- routeCode/serviceName: kode trayek atau nama layanan bila ada.
+- emissionCategory: kategori yang dipakai untuk faktor emisi.
+- confidence/status: tingkat kepastian dan status validasi.
+
+Gunakan satu fungsi determinasi pusat yang dipakai konsisten oleh:
+- import CSV,
+- import Excel,
+- backup restore,
+- bulk verification,
+- route calculation,
+- route cache,
+- tabel UI,
+- export Excel.
+
+Jangan sampai setiap komponen memiliki aturan klasifikasi moda sendiri-sendiri.
+
+Aturan klasifikasi:
+- Mobil konvensional/pribadi BBM -> kendaraan mobil, Google DRIVE.
+- Mobil listrik/hybrid -> kendaraan mobil EV/hybrid, Google DRIVE, kategori emisi
+  tetap EV/hybrid.
+- Motor konvensional BBM -> motor, Google TWO_WHEELER.
+- Motor listrik -> motor EV, Google TWO_WHEELER, kategori emisi tetap EV.
+- Ojol, ojek online, ojol motor, Gojek/GoRide, GrabBike, Maxim Bike,
+  ride-hailing motor -> sepeda motor/Ojol, Google TWO_WHEELER.
+- Taksi/taxi/Bluebird/GrabCar/GoCar yang tertulis jelas -> mobil/taksi,
+  Google DRIVE. Jangan menganggap semua ride-hailing sebagai taksi.
+- Bajaj harus tetap kategori Bajaj. Jika Google tidak menyediakan mode khusus,
+  gunakan mode jalan raya sebagai PROKSI geometri saja; jangan mengganti label
+  survei atau kategori emisinya menjadi taksi/motor pribadi.
+- Jalan kaki -> WALK, emisi operasional nol.
+- Sepeda -> BICYCLE, emisi operasional nol.
+- KRL Commuter Line -> TRANSIT dengan allowed mode RAIL.
+- MRT Jakarta -> TRANSIT dengan allowed mode SUBWAY.
+- LRT Jakarta/Jabodebek -> TRANSIT dengan allowed mode LIGHT_RAIL atau tipe
+  rail yang benar-benar sesuai respons API.
+- TransJakarta/Busway -> TRANSIT dengan allowed mode BUS.
+- Mikrotrans/JakLingko/angkot reguler -> TRANSIT dengan allowed mode BUS,
+  tetapi kategori emisi/layanan tetap Mikrotrans/JakLingko/angkot, jangan
+  digabung begitu saja dengan TransJakarta bila faktor emisinya berbeda.
+- Bus umum lain -> TRANSIT/BUS, simpan jenis layanan sebenarnya.
+
+Jika perjalanan berisi beberapa moda, jangan memilih satu moda dengan prioritas
+motor > mobil > transit atau sebaliknya. Jangan menjadikan Ojol sebagai alasan
+untuk membuang segmen KRL/TJ. Jangan menjadikan TRANSIT sebagai alasan untuk
+membuang segmen mobil/motor. Semua segmen eksplisit harus tetap ada sesuai
+urutan survei.
+
+Contoh:
+- Jalan Kaki -> KRL = segmen jalan kaki + segmen KRL.
+- KRL -> TransJakarta = segmen KRL + segmen TransJakarta.
+- TransJakarta -> Ojol = segmen bus TransJakarta + segmen Ojol motor.
+- Motor pribadi -> KRL -> Jalan Kaki = tiga segmen sesuai urutan.
+- Mobil pribadi saja = hanya segmen mobil; tidak boleh menjadi TRANSIT.
+
+======================================================================
+F. PENGENALAN KORIDOR, TRAYEK, STASIUN, DAN LAYANAN
+======================================================================
+
+Aplikasi harus mengenali nama moda dan kode trayek, bukan hanya kata "bus"
+atau "kereta".
+
+Buat transitRouteRegistry/service registry terpusat dan dapat diperbarui.
+Minimal:
+- Kode TransJakarta 3F, 9, dan 10H harus dikenali sebagai TransJakarta/BUS.
+- Nama TransJakarta, TJ, Busway, koridor, dan kode koridor harus dinormalisasi.
+- Mikrotrans/JakLingko dan kode trayeknya harus dikenali sebagai Mikrotrans/
+  JakLingko/angkot, bukan otomatis TransJakarta.
+- Kode trayek angkot reguler harus dipisahkan dari kode TransJakarta.
+- KRL/Commuter Line, MRT Jakarta, LRT Jakarta, dan LRT Jabodebek harus punya
+  alias dan service type masing-masing.
+- Jangan menganggap semua angka tunggal sebagai nomor koridor. Kode seperti
+  "9" hanya dianggap TransJakarta jika konteks kolom/teksnya memang kode
+  koridor/trayek atau cocok dengan registry yang tervalidasi.
+- Jangan mengarang trayek yang tidak dikenal. Simpan sebagai UNKNOWN_ROUTE_CODE
+  dan tampilkan di audit.
+
+Gunakan sumber data resmi/operator atau data GTFS/daftar trayek resmi jika
+tersedia dan dapat diakses. Simpan sumber, tanggal pembaruan, dan versi registry.
+Jangan menyatakan trayek telah diverifikasi jika hanya berdasarkan tebakan.
+
+Untuk setiap hasil transit, baca dan simpan:
+- vehicleType dari Google Maps,
+- nama layanan/line,
+- shortName/kode koridor/trayek,
+- stasiun/halte naik,
+- stasiun/halte turun,
+- daftar pemberhentian,
+- jarak dan durasi per segmen.
+
+Jangan hanya melihat bahwa API mengembalikan TRANSIT. Pastikan jenis kendaraan
+dan nama layanannya cocok dengan moda yang dipilih responden.
+
+======================================================================
+G. ROUTING MULTIMODA: HITUNG SETIAP SEGMEN, BUKAN MODA REPRESENTATIF
+======================================================================
+
+Ini inti patch.
+
+Jika responden menggunakan lebih dari satu moda, hitung berdasarkan urutan
+dan jarak segmen yang benar-benar digunakan. Jangan menghitung seluruh perjalanan
+dengan satu moda representatif.
+
+Buat journey planner otomatis yang:
+1. Membaca orderedSegments.
+2. Menentukan endpoint setiap segmen.
+3. Menentukan stasiun/halte transfer yang sesuai dengan layanan yang dipilih.
+4. Menghitung setiap segmen menggunakan API/mode yang sesuai.
+5. Menggabungkan hasil menjadi satu perjalanan komposit.
+6. Menyimpan jarak total, jarak emisi, durasi, endpoint, layanan, dan bukti
+   setiap segmen secara terpisah.
+
+Aturan API:
+- DRIVE -> Google Routes DRIVE.
+- TWO_WHEELER -> Google Routes TWO_WHEELER.
+- KRL -> TRANSIT + allowedTransitModes RAIL.
+- MRT -> TRANSIT + allowedTransitModes SUBWAY.
+- LRT -> TRANSIT + allowedTransitModes LIGHT_RAIL.
+- TransJakarta -> TRANSIT + allowedTransitModes BUS.
+- Mikrotrans/JakLingko/angkot -> TRANSIT + allowedTransitModes BUS, tetapi
+  identitas layanan tetap dipisah.
+- Jalan kaki -> WALK.
+- Sepeda -> BICYCLE.
+
+Jika hanya KRL yang dipilih, jangan membiarkan Google memasukkan bus/shuttle
+sebagai moda perjalanan utama. Jika API mengembalikan BUS padahal hanya KRL
+yang dipilih:
+- validasi sebagai MODE_MISMATCH,
+- jangan menandai hasil sebagai BERHASIL/terverifikasi,
+- jangan memasukkan jarak bus ke emisi KRL,
+- coba strategi stasiun-ke-stasiun KRL: cari stasiun KRL yang relevan dan
+  terdekat dari titik asal, lalu stasiun KRL yang relevan dan dekat kampus,
+  kemudian hitung segmen KRL saja,
+- hitung akses/egress jalan kaki secara terpisah,
+- jika tidak dapat dibuktikan, tandai PERLU_REVIEW, bukan mengarang hasil.
+
+Untuk kombinasi KRL + TransJakarta, gunakan kedua layanan tersebut dan pastikan
+respons API benar-benar memuat segmen RAIL dan BUS. Jika API tidak dapat
+menjamin urutan layanan, pecah otomatis pada stasiun/halte transfer yang
+terverifikasi. Jangan memakai moda representatif TRANSIT tanpa rincian.
+
+Untuk kombinasi moda jalan raya + transit:
+- hitung segmen jalan raya sesuai kendaraan yang dipilih,
+- cari stasiun/halte yang masuk akal dan terverifikasi,
+- hitung segmen transit sesuai layanan yang dipilih,
+- hitung akses/egress berjalan kaki secara terpisah,
+- jangan mengganti moda jalan raya menjadi transit atau sebaliknya.
+
+Jangan memaksa pengguna mengisi titik transfer secara manual jika aplikasi
+bisa mengusulkannya dari hasil Google Maps/Places. Pilih kandidat transfer
+paling masuk akal berdasarkan jaringan moda yang dipilih, jarak, dan urutan
+perjalanan. Simpan alasan pemilihan dan sumbernya. Jika tidak ada bukti yang
+cukup, tandai tidak terverifikasi.
+
+Jarak:
+- Simpan jarak total perjalanan.
+- Simpan jarak setiap segmen.
+- Simpan jarak kendaraan bermotor/transit yang relevan untuk emisi.
+- Jalan kaki dan sepeda boleh tercatat jaraknya, tetapi tidak menambah emisi
+  operasional kendaraan.
+- Jangan mencampur jarak akses jalan kaki ke jarak emisi KRL/TJ.
+- Total jarak komposit harus konsisten dengan penjumlahan segmen (toleransi
+  hanya untuk pembulatan dan harus dicatat).
+- Jangan mengganti jarak yang tidak tersedia menjadi nol.
+- Jangan memakai jarak garis lurus sebagai jarak rute jaringan tanpa label
+  metode yang jelas.
+
+Faktor emisi:
+- Pertahankan kategori kendaraan/layanan yang spesifik.
+- KRL, MRT, LRT, TransJakarta, Mikrotrans/JakLingko/angkot, motor BBM, motor EV,
+  mobil BBM, mobil EV/hybrid, taksi, Bajaj, dan moda lain jangan digabung
+  menjadi satu kategori "TRANSIT" atau "DRIVE" untuk faktor emisi.
+- Google travelMode hanya untuk mendapatkan geometri/rute; bukan kategori emisi.
+- Gunakan faktor emisi yang sudah ada di project/sumber penelitian. Jangan
+  membuat angka faktor emisi baru tanpa sumber. Jika faktor tidak ada, tampilkan
+  "FAKTOR_EMISI_BELUM_TERSEDIA" dan jangan mengarang total emisi.
+
+======================================================================
+H. PERBAIKAN LAST-MILE DAN VALIDASI STASIUN TUJUAN
+======================================================================
+
+Jangan pernah menganggap stasiun pertama/terakhir yang muncul di respons API
+otomatis sebagai titik last-mile.
+
+Stasiun/halte akhir harus benar-benar dekat dengan Universitas Trisakti Kampus A.
+Hitung jarak akses/egress aktual dari stasiun/halte ke kampus menggunakan
+walking route atau metode jaringan yang jelas.
+
+Kasus stasiun Cawang yang berjarak sekitar 16 km dari kampus tidak boleh
+ditandai sebagai "last-mile station" menuju kampus. Jika jarak egress terlalu
+jauh:
+- cari stasiun/halte lain yang masih sesuai dengan layanan yang dipilih,
+- pastikan stasiun itu memang berada pada jaringan/koridor layanan yang benar,
+- hitung jarak berjalan kaki/segmen lanjutan,
+- atau tandai rute belum valid jika tidak ada endpoint yang masuk akal.
+
+Gunakan batas egress default yang konservatif dan dapat dikonfigurasi
+(misalnya 3 km untuk penanda last-mile, bukan batas mutlak untuk seluruh
+perjalanan). Jika lebih jauh dari batas tersebut, jangan beri label last-mile.
+Jangan menyembunyikan jarak jauh tersebut.
+
+Simpan field terpisah:
+- departureStation/stop,
+- arrivalStation/stop,
+- transferStations/stops,
+- lastMileDistanceKm,
+- lastMileStatus,
+- lastMileValidationNote.
+
+Jangan tertukar antara stasiun keberangkatan di dekat asal dengan stasiun
+kedatangan di dekat kampus.
+
+======================================================================
+I. TITIK ASAL AMBIGU / PROKSI KOTA: OTOMATIS PILIH KANDIDAT TERDEKAT
+======================================================================
+
+Saya tidak ingin diminta menyetujui satu per satu titik proksi kota/kabupaten.
+
+Ubah alur untuk lokasi yang masih bisa ditentukan secara administratif:
+1. Cari beberapa kandidat Google Places yang relevan dengan kecamatan/kota/
+   kabupaten pada master.
+2. Filter kandidat agar benar-benar berada di wilayah administratif yang diminta.
+3. Hitung jarak kandidat ke tujuan tetap Universitas Trisakti Kampus A.
+4. Pilih kandidat valid dengan jarak terdekat ke kampus.
+5. Simpan seluruh kandidat, kandidat terpilih, jarak kandidat, query, dan alasan.
+6. Tandai bahwa titik tersebut adalah PROKSI, bukan alamat rumah responden.
+7. Lanjutkan routing otomatis tanpa modal persetujuan manual.
+
+Untuk kecamatan yang jelas, prioritaskan kantor kecamatan/titik representatif
+yang benar-benar berada di kecamatan itu.
+
+Untuk kota/kabupaten saja, gunakan kandidat representatif resmi yang relevan
+(misalnya kantor wali kota/bupati atau titik pusat administratif yang sesuai),
+lalu pilih kandidat valid terdekat ke kampus. Jangan memilih POI acak hanya
+karena jaraknya dekat.
+
+Untuk nama asal yang ambigu, lakukan pencarian dengan konteks kecamatan,
+kota/kabupaten, provinsi, dan Indonesia. Pilih kandidat terdekat ke kampus
+hanya jika wilayah administratifnya cocok.
+
+Jika data asal hanya berisi kata seperti "rumah" tanpa kecamatan/kota atau
+petunjuk geografis lain, jangan mengarang koordinat. Tandai UNRESOLVED karena
+tidak ada dasar geografis untuk menentukan lokasi. Jangan membuat titik palsu.
+
+Status yang harus dibedakan:
+- EXACT_ORIGIN: alamat/titik asal spesifik.
+- VERIFIED_SUBDISTRICT_PROXY: proksi kecamatan.
+- AUTO_SELECTED_CITY_PROXY: proksi kota/kabupaten yang dipilih otomatis.
+- AMBIGUOUS_AUTO_RESOLVED: lokasi ambigu yang berhasil dipadankan dengan bukti.
+- UNRESOLVED_NO_GEO_CONTEXT: tidak cukup informasi geografis.
+
+Jangan menggunakan titik asal proksi sebagai titik stasiun keberangkatan.
+Titik asal dan titik stasiun harus menjadi dua objek yang berbeda.
+
+======================================================================
+J. IMPORT MASTER DATA LANGSUNG
+======================================================================
+
+Saat ini parser workbook project mengharapkan sheet DAFTAR_RUTE, sedangkan
+file master yang saya lampirkan memiliki sheet Master_Data_Gabungan.
+Tambahkan importer/adaptor yang bisa membaca Master_Data_Gabungan langsung,
+tanpa merusak importer CSV/worklist yang sudah ada.
+
+Kolom yang relevan di Master_Data_Gabungan antara lain:
+- ID_Master
+- Lokasi_Asal_Mentah
+- Kecamatan_Teridentifikasi
+- Kota_Kabupaten_Teridentifikasi
+- Status_Kelengkapan_Lokasi
+- Moda_Utama_Terstandar
+- Moda_Detail_Pergi_1
+- Moda_Transit_Pergi_2_sd_5
+- Moda_Detail_Pulang_1
+- Kategori_Energi_Kendaraan
+- Frekuensi_Hari_Per_Minggu_Est
+- KotaKab_Final
+
+Persyaratan:
+- Dapat membaca sheet Master_Data_Gabungan walaupun sheet lain ada.
+- Header dibaca secara case-insensitive dan tahan terhadap spasi/BOM.
+- Sel kosong, formula kosong, baris kosong, dan nilai null tidak boleh
+  menyebabkan crash.
+- Validasi kolom wajib sebelum import dan tampilkan error yang jelas.
+- Pertahankan seluruh ID_Master yang valid.
+- Buat mapping responden ke route group dengan deterministik.
+- Kelompokkan rute hanya jika asal dan urutan moda pergi kompatibel.
+  Jangan menggabungkan dua responden yang asalnya sama tetapi pola modanya
+  berbeda.
+- Jika backup/worklist sudah memiliki ID_Rute untuk ID_Master tertentu,
+  pertahankan ID tersebut dan jangan membuat ID baru tanpa alasan.
+- Jangan gunakan Moda_Detail_Pulang_1 untuk rute pergi.
+- Jangan tampilkan/ekspor Nama_Responden, Email_Responden, NIM_NIK, atau
+  timestamp pribadi ke tabel publik, log, dan export hasil routing.
+- Tetap dukung upload 5 CSV lama.
+- Tangani error import Excel dengan aman; jangan mengakses properti .name dari
+  object undefined. Validasi sheet dan workbook sebelum parsing.
+- Tampilkan preview jumlah responden, jumlah route group, baris invalid,
+  kolom moda kosong, konflik moda, dan lokasi yang memerlukan proksi.
+
+======================================================================
+K. EXCEL OUTPUT HARUS JELAS DAN MUDAH DIAUDIT
+======================================================================
+
+Perbaiki export Excel supaya pembaca tidak perlu menebak moda responden.
+Jangan lagi mengisi kolom "Moda" hanya dengan DRIVE/TRANSIT/TWO_WHEELER.
+
+Pertahankan sheet lama yang masih digunakan, tetapi perjelas dan tambahkan
+kolom/sheet berikut.
+
+1. HASIL_RUTE
+   Minimal:
+   - ID_Rute
+   - ID_Master_Terkait
+   - Lokasi_Asal_Mentah
+   - Titik_Asal_Terpilih
+   - Jenis_Titik_Asal (EXACT/PROKSI_KECAMATAN/PROKSI_KOTA)
+   - Moda_Utama_Survei_Asli
+   - Moda_Pergi_1_Survei_Asli
+   - Moda_Transit_Survei_Asli
+   - Pola_Moda_Survei_Asli
+   - Moda_Determinasi
+   - Dasar_Determinasi (EXPLICIT/INFERRED/PARTIAL/CONFLICT)
+   - Urutan_Moda_Aktual
+   - Layanan/Trayek_Terdeteksi
+   - Jumlah_Segmen
+   - Jarak_Total_Rute_KM
+   - Jarak_Emisi_KM
+   - Metode_Jarak_Emisi
+   - Status_Verifikasi_Moda
+   - Stasiun/Halte_Awal
+   - Stasiun/Halte_Akhir
+   - Last_Mile_KM
+   - Durasi
+   - Status_Titik_Asal
+   - Status_Routing
+   - Alasan_Status
+   - URL_Google_Maps
+
+2. DETAIL_SEGMEN
+   Satu baris per segmen aktual:
+   - ID_Rute
+   - Nomor_Segmen
+   - Urutan
+   - Moda_Survei_Asli
+   - Kategori_Kendaraan
+   - Google_Travel_Mode
+   - Layanan_Aktual
+   - Kode_Trayek/Koridor
+   - Asal_Segmen
+   - Tujuan_Segmen
+   - Stasiun/Halte
+   - Vehicle_Type_API
+   - Jarak_Total_Segmen_KM
+   - Jarak_Emisi_Segmen_KM
+   - Faktor_Emisi_ID
+   - Durasi
+   - Status_Verifikasi
+   - Sumber_Data
+   - Catatan
+
+3. MULTI_LEG_SEGMEN
+   Satu baris per kaki perjalanan survei dan hasil hitungnya. Jangan hanya
+   menampilkan rencana yang belum dihitung.
+
+4. MAPPING_RESPONDEN
+   Tetap satu baris per ID_Master, jangan ada ID_Master yang hilang.
+   Tambahkan kolom moda survei asli, moda hasil determinasi, urutan segmen,
+   jarak tiap segmen atau referensi ke DETAIL_SEGMEN, jarak total, jarak emisi,
+   status, dan alasan. Kolom Moda tidak boleh hanya berisi TRANSIT/DRIVE.
+
+5. AUDIT_MODA
+   Buat sheet audit khusus berisi:
+   - ID_Rute dan ID_Master
+   - nilai moda asli
+   - hasil determinasi
+   - sumber kolom
+   - konflik data
+   - jenis layanan yang diminta
+   - jenis layanan yang dikembalikan API
+   - apakah cocok/tidak cocok
+   - hasil lama yang dicurigai salah
+   - tindakan (PRESERVE/RECOMPUTE/REVIEW)
+
+6. RINGKASAN_MODA
+   Rekap jumlah responden dan jarak/emisi per kategori moda/layanan yang
+   spesifik: motor BBM, motor EV, mobil BBM, mobil EV/hybrid, sepeda,
+   KRL, MRT, LRT, TransJakarta, Mikrotrans/JakLingko/angkot, Ojol,
+   taksi, Bajaj, jalan kaki, dan kategori lain yang memang tersedia.
+
+Format workbook:
+- header jelas dan konsisten,
+- freeze top row,
+- auto-filter,
+- lebar kolom yang wajar,
+- angka jarak/emisi dengan format desimal konsisten,
+- warna status yang konsisten,
+- jangan gabungkan sel secara berlebihan,
+- sheet tetap bisa dibaca dan diproses ulang oleh aplikasi.
+
+======================================================================
+L. API KEY, KUOTA, DAN ROTASI OTOMATIS
+======================================================================
+
+Saya ingin aplikasi dapat berpindah ke API key cadangan secara otomatis jika
+key/project aktif mengalami kuota habis atau auth failure, sehingga saya
+cukup menambahkan/mengganti slot key dan melanjutkan pekerjaan.
+
+PENTING: aplikasi TIDAK BOLEH mengklaim bisa membuat API key Google Cloud baru
+secara otomatis. Pembuatan key/project memerlukan akses dan otorisasi pemilik
+Google Cloud. Jangan mencoba mengakali billing atau kuota.
+
+Implementasikan:
+- Multi-slot API key manager, minimal 3 slot dan mudah diperluas.
+- Tiap slot berpasangan dengan Google Cloud Project ID.
+- Dukung konfigurasi environment variable:
+  VITE_GOOGLE_MAPS_API_KEY
+  VITE_GOOGLE_CLOUD_PROJECT_ID
+  VITE_GOOGLE_MAPS_API_KEY_2
+  VITE_GOOGLE_CLOUD_PROJECT_ID_2
+  VITE_GOOGLE_MAPS_API_KEY_3
+  VITE_GOOGLE_CLOUD_PROJECT_ID_3
+  dan pola slot berikutnya jika diperlukan.
+- Tetap kompatibel dengan satu key lama.
+- UI menampilkan slot aktif, slot tersedia/tidak tersedia, project ID,
+  status key, dan tombol switch. API key harus dimasking.
+- Jangan simpan key ke backup, log, Excel, atau localStorage permanen.
+  Jika user memasukkan key lewat UI, gunakan penyimpanan sesi yang aman
+  dan beri peringatan bahwa browser-side key tetap dapat terlihat oleh
+  pengguna browser. Utamakan environment variable AI Studio.
+- Deteksi error QUOTA, RESOURCE_EXHAUSTED, OVER_QUERY_LIMIT, 429,
+  REQUEST_DENIED, API_KEY_INVALID, PERMISSION_DENIED, dan error auth lain.
+- Jangan rotasi untuk ZERO_RESULTS, NO_ROUTE, INVALID_ARGUMENT, atau bug
+  request; itu bukan kuota habis.
+- Setelah QUOTA/AUTH pada slot aktif, simpan checkpoint dan pause batch,
+  lalu coba slot lain yang sudah dikonfigurasi.
+- Rotasi untuk mengatasi kuota hanya ke Cloud Project ID yang BERBEDA.
+  Dua API key dalam project Google Cloud yang sama berbagi kuota project;
+  jangan menganggap key baru dalam project yang sama sebagai kuota baru.
+- Jika SDK Google Maps sudah dimuat dengan key lama, implementasikan pergantian
+  SDK/key secara aman (misalnya reload terkontrol setelah checkpoint), atau
+  gunakan mekanisme request yang memang mendukung key aktif secara dinamis.
+  Jangan hanya mengganti variabel state sementara SDK masih memakai key lama.
+- Setelah pindah project, perbarui project scope/quota tracking dengan benar.
+  Jangan mereset counter hanya karena key berubah jika Cloud Project ID sama.
+- Jika semua slot gagal/habis, hentikan batch dengan aman dan tampilkan panel:
+  "SEMUA API SLOT HABIS — TAMBAHKAN KEY/PROJECT BARU".
+  Tampilkan instruksi singkat untuk menambahkan key dan project ID di
+  AI Studio, restart preview, lalu lanjutkan dari checkpoint.
+- Setelah key baru tersedia, resume antrean tanpa menghitung ulang rute
+  BERHASIL yang sudah valid.
+- API key tidak boleh pernah ditampilkan penuh di UI/log.
+
+Perbarui ApiMigrationCenter, README, dan MIGRASI_API_AI_STUDIO.md.
+Jelaskan secara jujur batasan kuota: mengganti key di project yang sama tidak
+mengembalikan kuota project.
+
+======================================================================
+M. EFISIENSI, CACHE, DAN KEAMANAN DATA
+======================================================================
+
+- Cache key harus mencakup origin, destination, urutan segmen, jenis kendaraan,
+  allowedTransitModes, kode trayek/layanan, dan versi algoritma.
+- Jangan memakai cache TRANSIT generik untuk KRL-only atau TransJakarta-only.
+- Jangan menggunakan cache hasil moda representatif lama untuk rencana segmen baru.
+- Gunakan cache hit sebelum request API.
+- Deduplicate request untuk route group yang benar-benar identik.
+- Jangan menggabungkan responden dengan urutan moda berbeda.
+- Terapkan concurrency limit, retry dengan exponential backoff, pause/resume,
+  cancel, dan checkpoint.
+- Jangan retry tanpa batas.
+- Simpan log yang menjelaskan setiap keputusan moda dan pemilihan titik asal.
+- Jangan mengulang API call untuk rute BERHASIL yang sudah tervalidasi.
+- Hasil BERHASIL lama yang tidak cocok dengan moda survei harus ditandai
+  LEGACY_MODE_MISMATCH dan masuk antrean hitung ulang; jangan dianggap valid.
+- Pertahankan hasil lama dalam arsip/audit/backup.
+- Jangan menandai jarak sebagai nol jika API gagal atau jarak tidak tersedia.
+- Pastikan backup/restore lama tetap kompatibel dan lakukan migrasi schema
+  secara backward-compatible.
+- Simpan progress dan checkpoint sebelum rotasi API, import ulang, atau migrasi.
+
+======================================================================
+N. UI DAN TABEL
+======================================================================
+
+Pertahankan gaya UI yang sekarang saya sukai. Jangan redesign besar-besaran.
+
+Perjelas tabel agar dalam satu baris terlihat:
+- pilihan moda asli responden,
+- urutan moda yang dipakai,
+- hasil determinasi aplikasi,
+- apakah keputusan eksplisit atau inferensi,
+- layanan/trayek yang dipilih,
+- jarak total,
+- jarak emisi,
+- status kecocokan API,
+- titik asal exact/proksi,
+- alasan jika ada mismatch.
+
+Tambahkan drawer/detail per route untuk melihat urutan segmen, stasiun/halte,
+vehicle type, jarak, durasi, dan sumber bukti. Jangan membuat UI penuh teks
+yang sulit dibaca. Gunakan label Indonesia yang konsisten.
+
+Jika moda asli dan moda hasil routing berbeda, tampilkan warning yang jelas.
+Jika berbeda karena proksi teknis Google API, jelaskan bahwa itu hanya
+representasi teknis dan bukan perubahan pilihan survei.
+
+======================================================================
+O. MIGRASI DATA DAN AUDIT BACKUP
+======================================================================
+
+Baca backup JSON lengkap, jangan hanya membaca ringkasan.
+
+- Total yang tercatat pada backup: 485 route groups dan 793 responden.
+- Audit seluruh route result yang sudah ada.
+- Jangan menghapus hasil lama.
+- Jangan menghitung ulang semua rute tanpa alasan.
+- Pertahankan hasil lama yang benar dan tervalidasi.
+- Tandai hasil lama yang moda aktualnya tidak cocok dengan moda survei.
+- R0083 wajib menjadi contoh audit: pilihan pergi Jalan Kaki -> KRL, sedangkan
+  hasil lama memasukkan layanan bus/shuttle sebelum kereta. Tandai mismatch,
+  simpan hasil historis, dan jadwalkan hitung ulang KRL-only.
+- Jangan menganggap status BERHASIL lama otomatis berarti moda sudah benar.
+- Periksa transitModeVerified, vehicleType, serviceName, route warnings,
+  segment list, dan allowed transit preference.
+- Buat laporan migrasi: jumlah hasil valid dipertahankan, jumlah mismatch,
+  jumlah perlu hitung ulang, jumlah lokasi proksi otomatis, jumlah lokasi
+  yang benar-benar tidak dapat ditentukan.
+- Cocokkan jumlah 793 ID_Master sebelum dan sesudah migrasi. Tidak boleh ada
+  responden hilang atau terduplikasi.
+
+======================================================================
+P. TEST WAJIB / ACCEPTANCE CRITERIA
+======================================================================
+
+Buat atau perbarui unit test dan integration test. Minimal skenario berikut
+harus lulus:
+
+1. Mobil pribadi eksplisit -> DRIVE, tidak pernah berubah menjadi TRANSIT.
+2. Motor pribadi eksplisit -> TWO_WHEELER.
+3. Ojol/Gojek/GoRide/GrabBike/Maxim Bike/ride-hailing motor -> TWO_WHEELER.
+4. Taksi/GrabCar/GoCar/Bluebird yang tertulis jelas -> DRIVE.
+5. KRL saja -> RAIL; tidak boleh menyertakan BUS.
+6. MRT saja -> SUBWAY.
+7. LRT saja -> LIGHT_RAIL.
+8. TransJakarta 3F -> BUS/TransJakarta.
+9. TransJakarta 9 -> BUS/TransJakarta bila konteksnya kode trayek/koridor.
+10. TransJakarta 10H -> BUS/TransJakarta.
+11. Mikrotrans/JakLingko/angkot -> BUS tetapi kategori layanan tetap spesifik.
+12. Jalan Kaki -> KRL menghasilkan dua segmen terpisah.
+13. KRL -> TransJakarta menghasilkan dua segmen layanan terpisah.
+14. TransJakarta -> Ojol menghasilkan BUS + TWO_WHEELER, bukan satu moda.
+15. Motor -> KRL -> mobil menghasilkan tiga segmen berurutan.
+16. Moda_Detail_Pulang_1 tidak masuk ke rute pergi.
+17. Moda utama yang generik tidak menimpa detail moda pergi.
+18. Konflik moda tidak diam-diam mengubah nilai master; harus tercatat di audit.
+19. API mengembalikan BUS saat responden memilih KRL saja -> MODE_MISMATCH,
+    bukan BERHASIL.
+20. Stasiun Cawang yang 16 km dari kampus tidak lolos sebagai last-mile station.
+21. Titik proksi kota memilih kandidat valid terdekat ke kampus dan mencatat
+    bahwa itu proksi, tanpa meminta approval manual.
+22. Lokasi "Rumah" tanpa petunjuk geografis tidak diberi koordinat palsu.
+23. Master_Data_Gabungan bisa diimpor langsung.
+24. Import 5 CSV lama tetap berfungsi.
+25. Semua 793 ID_Master tetap ada di export mapping.
+26. Export Excel memiliki moda survei asli dan moda hasil determinasi secara
+    terpisah.
+27. Cache KRL-only tidak tertukar dengan cache BUS+RAIL.
+28. Rotasi API tidak pindah ke key lain yang masih berada di Cloud Project sama
+    saat masalahnya adalah kuota project.
+29. Rotasi API ke project berbeda menyimpan checkpoint dan tidak mengulang
+    hasil rute valid.
+30. Jika semua slot habis, batch berhenti aman dan menampilkan instruksi
+    menambahkan key/project baru.
+
+Jalankan:
+- npm install (jika jaringan/dependency tersedia)
+- npm run typecheck
+- npm test
+- npm run build
+
+Jika ada command yang tidak bisa dijalankan, tulis alasan dan jangan mengaku
+lulus. Perbaiki seluruh error yang muncul sebelum menyatakan patch selesai.
+
+======================================================================
+Q. OUTPUT AKHIR YANG WAJIB DIBERIKAN
+======================================================================
+
+Saya meminta hasil kerja nyata, bukan hanya penjelasan.
+
+Berikan:
+1. ZIP project final yang sudah dipatch dan siap di-import ke Google AI Studio.
+2. BUILD_STATUS.md yang mencatat semua perubahan dan hasil validasi sebenarnya.
+3. README.md dan MIGRASI_API_AI_STUDIO.md yang sudah diperbarui.
+4. Laporan audit moda/rute lama, termasuk R0083.
+5. Excel hasil terbaru jika proses migrasi/export dapat dilakukan tanpa
+   mengarang hasil API baru.
+6. Daftar file source yang diubah.
+7. Ringkasan test: PASS/FAIL/SKIPPED beserta alasan.
+8. Petunjuk singkat cara import project, restore backup, menambahkan API key
+   cadangan, dan melanjutkan antrean.
+
+Jika Google Maps API tidak tersedia atau kuota habis, jangan mengarang jarak
+baru. Selesaikan patch kode, migrasi lokal, audit, test, dan build terlebih
+dahulu. Tandai route yang perlu dihitung ulang sebagai antrean. Perhitungan
+API hanya boleh dilaporkan selesai jika request benar-benar dijalankan dan
+responsnya tersimpan.
+
+Jangan berhenti setelah mengubah satu atau dua file. Telusuri seluruh alur
+import -> mapping -> determinasi moda -> origin resolution -> route planning
+-> Google Maps API -> segment validation -> emission distance -> Excel export
+-> backup/restore. Pastikan semua memakai satu sumber aturan determinasi yang
+sama.
+
+Prioritas utama:
+1. Pilihan moda asli responden tidak boleh berubah.
+2. Perjalanan multimoda harus dihitung per segmen, bukan moda representatif.
+3. Layanan transit harus sesuai pilihan: KRL/MRT/LRT/TJ/Mikrotrans/angkot.
+4. Titik last-mile harus benar-benar dekat dengan Kampus A.
+5. Titik asal kota/kabupaten yang masih bisa diproksikan dipilih otomatis
+   berdasarkan kandidat valid terdekat ke kampus.
+6. Excel harus memperlihatkan pilihan survei dan hasil routing secara jelas.
+7. API key dapat dirotasi ke project cadangan yang berbeda dengan checkpoint.
+8. UI yang sudah ada dipertahankan dan aplikasi dibuat lebih efisien.
+
+MULAI DENGAN MEMERIKSA PROJECT DAN FILE DATA, LALU IMPLEMENTASIKAN SEMUA
+PERUBAHAN DI ATAS SAMPAI SELESAI. JANGAN HANYA MEMBALAS DENGAN RENCANA.

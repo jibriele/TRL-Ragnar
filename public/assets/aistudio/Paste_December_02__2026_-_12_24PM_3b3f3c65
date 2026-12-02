@@ -1,0 +1,768 @@
+MASTER COMMAND TERPADU — TRISAKTI ROUTE LAB
+FRESH ROUTING REPAIR + API KEY MANAGER 10 SLOT + CACHE-FIRST + AUDIT 86 RUTE + EXCEL FINAL
+
+BAHASA INSTRUKSI: Bahasa Indonesia.
+MODE KERJA: IMPLEMENTASI LANGSUNG PADA PROJECT YANG SEDANG TERBUKA.
+
+============================================================
+0. PERINTAH UTAMA DAN KONTEKS
+============================================================
+
+Saya ingin Anda memperbaiki project Trisakti Route Lab yang sedang terbuka. Jangan membuat aplikasi baru dari nol. Jangan menghapus fitur, data, cache, backup, atau hasil valid yang sudah ada. Pertahankan alur sederhana:
+1. Upload Master
+2. Hitung Jarak
+3. Hasil & Unduh
+
+Saya ingin aplikasi yang jauh lebih matang, otomatis, hemat Google Maps API, akurat secara geografis, dan dapat dipertanggungjawabkan untuk penelitian.
+
+Gunakan screenshot pengaturan dan hasil audit yang saya lampirkan sebagai bukti masalah UI dan status saat ini. Pada screenshot pengaturan terdapat bagian "Google Maps Platform (Server Proxy)", label scope project, tombol "Ganti Koneksi", dan "Uji Koneksi Server Proxy". Statusnya menunjukkan "Proxy Belum Terkonfigurasi". Label Scope Google Cloud Project (Non-Rahasia) BUKAN tempat untuk menempelkan API key. Buat pengelolaan API key yang benar dan jelas.
+
+Masalah yang harus diperbaiki:
+A. Slot API key belum tersedia.
+B. Aplikasi masuk Dry-Run karena GOOGLE_MAPS_API_KEY belum dikonfigurasi di server.
+C. Sebagian hasil simulasi/mock berpotensi terlihat seperti jarak sungguhan.
+D. Ada 86 rute di tab "Review & Dilewati" yang perlu ditinjau ulang.
+E. Ada hasil jarak yang tampak terlalu jauh, misalnya sekitar 42,986 km untuk asal Tegal Alur/Kalideres menuju Kampus Trisakti.
+F. Ada perjalanan multimoda yang rantai segmennya salah/berputar, misalnya M-016.
+G. Sistem harus memeriksa database/cache lebih dahulu sebelum menghubungi Google Maps.
+H. Mengganti API key atau koneksi tidak boleh mengulang seluruh perhitungan dari awal.
+I. Excel hasil akhir harus lebih rapi dan mudah diaudit.
+
+Jangan hanya membuat UI atau menjelaskan rencana. Audit source code, ubah kode sebenarnya, integrasikan ke alur utama, lalu jalankan test, typecheck, dan build jika environment mendukung.
+
+============================================================
+1. ARSITEKTUR API KEY MANAGER — MAKSIMAL 10 SLOT
+============================================================
+
+Buat bagian pengaturan baru bernama "API KEY MANAGER" atau "Manajemen Koneksi Google Maps".
+
+Kebutuhan UI:
+- Maksimal 10 slot API key.
+- Slot 01 sampai Slot 10.
+- Setiap slot mempunyai:
+  1. Nama/alias slot, misalnya "Maps Project Utama".
+  2. Label Google Cloud Project (non-rahasia).
+  3. Input API key bertipe password/secret.
+  4. Status: Belum Diisi, Tersimpan, Aktif, Cadangan, Koneksi Gagal, Key Tidak Valid, API Belum Aktif, Billing Bermasalah, Kuota Habis, atau Perlu Pemeriksaan.
+  5. Tombol Simpan/Perbarui.
+  6. Tombol Uji Koneksi.
+  7. Tombol Jadikan Aktif.
+  8. Tombol Hapus Slot dengan konfirmasi.
+  9. Waktu terakhir diuji.
+  10. Informasi project dan layanan API yang aktif jika tersedia.
+- Tampilkan jumlah slot terisi, slot aktif, dan slot cadangan.
+- Sediakan pilihan prioritas/urutan slot yang dapat diatur pengguna.
+- Tampilkan error yang mudah dipahami, bukan hanya "connection failed".
+- Jangan menampilkan API key utuh setelah disimpan. Tampilkan hanya alias dan petunjuk tersamarkan seperti ••••••••ABCD.
+- Jangan pernah memasukkan API key ke log, error message, export Excel, screenshot audit, source map, URL query string, atau analytics.
+- Jangan menyimpan API key mentah di localStorage, IndexedDB, file JSON publik, browser bundle, atau source code frontend.
+
+Arsitektur keamanan wajib:
+1. API key disimpan di backend sebagai environment secret atau Secret Manager.
+2. Frontend hanya mengirim alias/slot ID dan instruksi pengujian; frontend tidak boleh membaca secret kembali.
+3. Backend mengelola pemetaan slot ID ke secret yang aman.
+4. Jika platform AI Studio yang sedang dipakai tidak menyediakan penyimpanan secret/backend yang aman, jelaskan keterbatasannya dan siapkan backend proxy yang benar, misalnya Cloud Run atau layanan backend setara. Jangan berpura-pura key aman jika sebenarnya hanya disimpan di browser.
+5. Jangan hardcode API key ke source code.
+6. Batasi setiap key sesuai kebutuhan API, HTTP referrer/IP restriction yang sesuai arsitektur, API restriction, dan project yang benar.
+7. Jangan mencampur Gemini API key dengan Google Maps Platform API key. Keduanya berbeda.
+8. "Label Scope Google Cloud Project (Non-Rahasia)" hanya label identitas project, bukan kolom API key.
+
+Fungsi pengujian koneksi:
+- Uji Places API dan Routes API secara terpisah jika keduanya dibutuhkan.
+- Tampilkan apakah key dikenali, API aktif, billing aktif, restriction sesuai, dan server proxy dapat menjangkau layanan.
+- Pengujian harus menggunakan request valid dan seminimal mungkin.
+- Jangan melakukan test berulang otomatis yang menghabiskan kuota.
+- Catat waktu, slot alias, jenis API yang diuji, dan hasil tanpa menyimpan secret.
+- Tombol "Uji Koneksi" tidak boleh menjalankan perhitungan semua responden.
+
+============================================================
+2. ATURAN ROTASI KEY, FAILOVER, DAN KUOTA
+============================================================
+
+PENTING: Sepuluh slot adalah pengelolaan beberapa credential/proyek yang sah, bukan cara mengakali kuota, billing, atau batas penggunaan Google Maps Platform.
+
+Buat mekanisme failover yang aman:
+1. Slot aktif dipakai sebagai koneksi utama.
+2. Slot cadangan yang sudah diuji dapat dipilih sebagai koneksi alternatif.
+3. Jika terjadi error autentikasi/key invalid atau konfigurasi pada satu slot, sistem boleh menghentikan request, mengidentifikasi error, lalu menawarkan atau menggunakan slot cadangan yang sah sesuai kebijakan admin.
+4. Jika terjadi error kuota habis, billing disabled, atau rate limit, JANGAN otomatis berpindah-pindah key untuk menghindari batas kuota. Klasifikasikan error secara tepat.
+5. Jika beberapa slot berada pada Google Cloud Project yang sama, rotasi key tidak menambah kuota project. Tampilkan peringatan ini di UI.
+6. Jika kuota project habis, jeda antrean, simpan checkpoint, tampilkan penyebab dan waktu/aksi pemulihan yang diperlukan. Pengguna dapat melanjutkan setelah kuota tersedia atau memilih project lain yang memang dimiliki/diotorisasi dan mempunyai billing serta kuota sendiri, dengan tetap mematuhi ketentuan Google.
+7. Jangan mengklaim pergantian key dapat menghilangkan batas kuota.
+8. Jangan mengirim request yang sama berulang kali hanya karena key diganti.
+9. Jika slot diganti, pekerjaan yang sudah selesai tetap selesai. Hanya pekerjaan yang belum selesai atau request yang gagal secara aman yang boleh dilanjutkan.
+10. Simpan audit perubahan slot: waktu, slot lama, slot baru, alasan, dan pekerjaan yang dilanjutkan. Jangan simpan key mentah.
+
+Klasifikasi error harus membedakan sekurangnya:
+- KEY_INVALID / AUTHENTICATION_ERROR
+- API_NOT_ENABLED
+- BILLING_DISABLED
+- PROJECT_CONFIGURATION_ERROR
+- QUOTA_EXCEEDED
+- RATE_LIMITED
+- NETWORK_TEMPORARY_ERROR
+- INVALID_REQUEST
+- ROUTE_NOT_FOUND
+- UNKNOWN_PROVIDER_ERROR
+
+Retry:
+- Retry terbatas dengan exponential backoff hanya untuk error sementara yang memang dapat dicoba ulang.
+- Jangan retry invalid request, API belum aktif, key invalid, billing disabled, atau kuota habis tanpa tindakan yang relevan.
+- Jangan mengubah error menjadi hasil sukses atau jarak perkiraan.
+- Jangan memakai key lain untuk menghindari quota/rate limits.
+
+============================================================
+3. CACHE-FIRST: DATABASE SEBELUM GOOGLE MAPS API
+============================================================
+
+Ini aturan inti untuk menghemat API. Urutan pemrosesan wajib:
+
+LANGKAH 1 — DATABASE MASTER / JSON
+- Baca database JSON, backup, dan data rute yang sudah tersedia.
+- Cari hasil rute yang pernah dihitung dan sudah tervalidasi.
+- Cocokkan identitas rute dan parameter routing secara ketat.
+
+LANGKAH 2 — INDEXEDDB
+- Cari cache lokal persisten yang valid.
+- Gunakan cache hanya jika fingerprint rute benar-benar cocok.
+
+LANGKAH 3 — CACHE ROUTE / PLACE
+- Periksa route cache seed JSON, cache Places, dan cache Google Maps yang tervalidasi.
+- Jangan memanggil Places API jika Place ID atau hasil geocoding yang sama sudah tersimpan dan masih layak digunakan.
+
+LANGKAH 4 — GOOGLE MAPS API
+- Hanya jika database dan seluruh cache yang relevan tidak memiliki hasil yang cocok, lakukan pencarian lokasi atau hitung rute sungguhan.
+
+Syarat kecocokan cache:
+- Asal sama berdasarkan Place ID atau koordinat yang telah diverifikasi.
+- Tujuan sama, yaitu Universitas Trisakti Kampus A atau tujuan penelitian yang sedang disetel.
+- Moda sama.
+- Urutan moda/segmen sama.
+- Jenis perjalanan sama (jalan kaki, kendaraan pribadi, transit, dan sebagainya).
+- Preferensi rute sama.
+- Untuk transit yang dipengaruhi waktu keberangkatan, tanggal/jam atau jendela waktu harus kompatibel.
+- Versi aturan routing dan skema cache kompatibel.
+- Cache berasal dari hasil Google Maps live yang benar-benar berhasil dan lolos validasi.
+
+Dilarang:
+- Menggunakan cache yang hanya mirip nama tetapi beda lokasi.
+- Menggunakan cache moda KRL untuk permintaan TransJakarta.
+- Menggunakan cache rute tunggal untuk permintaan multimoda.
+- Menggunakan cache DRY_RUN_MOCK, MOCK, estimasi, garis lurus, atau jarak sintetis sebagai hasil resmi.
+- Menggunakan cache yang asal/tujuannya tidak cocok.
+- Menggunakan hasil lama yang sudah tidak sesuai parameter transit tanpa memeriksa validitasnya.
+
+Fingerprint cache minimal memuat:
+- normalizedOrigin
+- originPlaceId atau koordinat terverifikasi
+- destinationPlaceId atau koordinat tujuan
+- normalizedMode
+- orderedSegments
+- travelMode / transit mode preference
+- departureTime bucket bila relevan
+- routingOptions
+- routingEngineVersion
+- cacheSchemaVersion
+
+Jika cache cocok:
+- Tidak ada request Google Maps.
+- Tandai sumber CACHE_GOOGLE_MAPS.
+- Pertahankan timestamp dan sumber hasil asli.
+- Catat cache hit.
+
+Jika cache tidak cocok:
+- Baru jalankan Google Maps.
+- Setelah berhasil dan lolos validasi, simpan ke IndexedDB dan database JSON sesuai arsitektur.
+- Simpan cache dengan provenance, tanggal, parameter, dan fingerprint.
+
+============================================================
+4. CHECKPOINT DAN RESUME TANPA MENGHITUNG ULANG
+============================================================
+
+Aplikasi harus aman jika:
+- API key diganti.
+- Slot aktif diganti.
+- Browser direfresh.
+- Tab ditutup dan dibuka lagi.
+- Koneksi internet terputus.
+- Kuota habis.
+- Server proxy restart.
+- Proses dihentikan di tengah jalan.
+
+Simpan checkpoint persisten per grup rute dan per segmen:
+- PENDING
+- PLACE_RESOLVED
+- ROUTE_REQUESTED
+- SEGMENT_COMPLETED
+- ROUTE_VALIDATED
+- COMPLETED
+- NEEDS_REVIEW
+- FAILED_RETRYABLE
+- FAILED_FINAL
+
+Aturan:
+1. Hasil yang sudah valid tidak dihitung ulang.
+2. Mengganti key tidak menghapus IndexedDB.
+3. Mengganti koneksi tidak mengubah route fingerprint.
+4. Request yang belum selesai dilanjutkan dari checkpoint terakhir yang aman.
+5. Hindari request duplikat saat reload atau double-click.
+6. Gunakan idempotency key untuk pekerjaan backend jika sesuai.
+7. Sediakan tombol "Lanjutkan Proses" dan "Jeda Aman".
+8. Tampilkan jumlah selesai, cache hit, pending, review, gagal, dan request fisik aktual.
+9. Jika satu grup memiliki beberapa segmen, segmen yang sudah tervalidasi tidak boleh dipanggil ulang ketika segmen lain gagal, selama fingerprint dan hasilnya masih valid.
+
+============================================================
+5. IDENTIFIKASI MODA RESPONDEN — WAJIB KONSISTEN
+============================================================
+
+Simpan jawaban moda mentah persis seperti yang ditulis responden, lalu buat hasil normalisasi terpisah.
+
+Aturan pemisah:
+1. "A | B", "A, B", atau daftar alternatif setara berarti responden kadang memakai A dan kadang B. Untuk satu rute representatif, pilih A/opsi pertama sesuai metodologi penelitian.
+2. Tanda "|" bukan perpindahan kendaraan.
+3. "A -> B", "A → B", atau tanda panah sejenis berarti satu perjalanan berurutan/multimoda.
+4. Pertahankan urutan moda persis seperti jawaban responden.
+5. Jangan salah membaca separator di dalam tanda kurung atau keterangan tambahan.
+6. Jika teks tidak jelas, tandai AMBIGUOUS; jangan menebak tanpa bukti.
+
+Kenali setidaknya:
+- TransJakarta / Busway / BRT
+- KRL Commuter Line
+- MRT
+- LRT
+- Mikrotrans / JakLingko
+- Angkot reguler
+- Bus umum
+- Ojek online
+- Taksi online/konvensional
+- Mobil pribadi
+- Sepeda motor
+- Sepeda
+- Jalan kaki
+- Transportasi umum massal / angkutan umum (kategori generik)
+
+Prioritas:
+- Moda eksplisit responden adalah aturan utama.
+- Jangan mengganti moda eksplisit hanya karena moda lain lebih cepat atau lebih pendek.
+- Jika responden menulis "transportasi umum massal", identifikasi kandidat berdasarkan asal dan jaringan transportasi yang benar-benar tersedia.
+- Contoh asal Bogor + moda generik: KRL dapat menjadi kandidat kuat jika lokasi asal dan akses stasiun masuk akal. Catat sebagai INFERRED, bukan EXPLICIT.
+- Untuk moda generik, pilih alternatif yang efisien di antara layanan yang terbukti tersedia dan masuk akal.
+- Jika layanan/operator tidak dapat dibuktikan, tandai SERVICE_UNVERIFIED.
+
+Simpan:
+- rawMode
+- normalizedMode
+- decisionType: EXPLICIT / INFERRED / AMBIGUOUS
+- confidence
+- reasoning
+- serviceEvidence
+- selectedMode
+
+============================================================
+6. LOGIKA MULTIMODA DAN PERUBAHAN MODA
+============================================================
+
+Untuk A -> B -> C, bentuk rantai perjalanan:
+ASAL RESPONDEN → TRANSFER 1 → TRANSFER 2 → TUJUAN KAMPUS.
+
+Validasi:
+1. Tujuan segmen 1 harus sama dengan asal segmen 2.
+2. Tujuan segmen 2 harus sama dengan asal segmen 3.
+3. Cocokkan Place ID/koordinat dan identitas halte/stasiun, bukan hanya string nama.
+4. Transfer harus merupakan halte/stasiun/terminal nyata yang kompatibel dengan dua moda.
+5. Jangan membuat transfer di Kampus Trisakti jika kampus adalah tujuan akhir, kecuali memang masuk akal dan terbukti.
+6. Jangan membuat rantai yang berputar dari asal ke kampus lalu kembali ke halte dan menuju kampus lagi.
+7. Jangan membuat segmen sintetis atau membagi total jarak dengan persentase buatan.
+8. Jangan menyatakan transfer valid hanya karena dua titik berdekatan.
+9. Untuk setiap segmen, simpan asal, tujuan, moda, operator/line jika terverifikasi, jarak meter, durasi informasi, Place ID/koordinat, dan bukti layanan.
+10. Total jarak multimoda hanya boleh dihitung dari jumlah jarak jaringan valid setiap segmen yang benar-benar berurutan.
+11. Jika satu segmen atau transfer belum terverifikasi, total jarak resmi harus kosong/null dan status PERLU_REVIEW atau TRANSFER_BELUM_TERVERIFIKASI.
+
+Perubahan moda:
+- Jika responden menulis "KRL -> TransJakarta", jangan mengubahnya menjadi "KRL -> Ojek Online".
+- Jika responden menulis satu moda eksplisit, jangan menambahkan moda lain kecuali memang diperlukan sebagai akses berjalan kaki yang diizinkan oleh metodologi dan dicatat terpisah.
+- Jika Google Maps mengusulkan rute transit dengan operator berbeda dari moda eksplisit, jangan klaim cocok tanpa verifikasi.
+- Jika Maps hanya menyebut BUS tanpa bukti operator TransJakarta/Mikrotrans, tandai SERVICE_UNVERIFIED.
+- Jika tidak ada rute sesuai moda eksplisit, jangan mengganti moda diam-diam. Tampilkan PERLU_REVIEW.
+
+Audit khusus M-016:
+- Audit ulang jawaban mentah dan rantai TransJakarta → Mikrotrans → Ojek Online.
+- Hasil lama memperlihatkan urutan yang mencurigakan: Bekasi Barat → Kampus Trisakti, Kampus → Grogol, lalu Grogol → Kampus.
+- Bangun ulang rantai dari asal responden menuju tujuan akhir, dengan transfer yang benar.
+- Jika transfer atau operator tidak dapat diverifikasi, jangan menyatakan BERHASIL.
+
+============================================================
+7. RESOLUSI ASAL DAN TUJUAN — JANGAN SALAH TITIK
+============================================================
+
+1. Pertahankan alamat asal mentah responden.
+2. Simpan hasil resolusi secara terpisah dari alamat mentah.
+3. Gunakan Place ID dan koordinat yang benar jika tersedia.
+4. Jangan memilih titik asal hanya karena paling dekat ke kampus.
+5. Jangan otomatis mengganti alamat responden menjadi kantor kecamatan.
+6. Teks seperti "rumah", "kos", "kec", "kecamatan" tanpa nama wilayah yang cukup jelas harus ditandai tidak cukup spesifik dan tidak menghabiskan API untuk pencarian berulang.
+7. Jika nama kelurahan/kecamatan/kota jelas, resolve lokasi administratif yang tepat dan tampilkan precision tier.
+8. Jika hanya diketahui wilayah administratif, gunakan proxy hanya jika metodologi penelitian mengizinkan. Beri label PROXY dan jangan menyebutnya alamat aktual responden.
+9. Jika hanya kota/kabupaten, gunakan CITY_PROXY hanya dengan persetujuan metodologi; selain itu PERLU_REVIEW.
+10. Tampilkan alamat mentah, alamat terpakai, Place ID, koordinat, dan precision tier dalam audit.
+
+Audit khusus M-004:
+- Asal mentah: Tegal Alur/Kalideres.
+- Hasil lama menggunakan Kantor Kecamatan Kalideres sebagai titik terpakai dan sumber DRY_RUN_MOCK.
+- Angka 42,986 km tersebut tidak boleh dipertahankan sebagai jarak resmi.
+- Resolve Tegal Alur/Kalideres dengan lokasi yang tepat.
+- Hitung ulang moda TransJakarta menggunakan Google Maps live atau cache live yang benar-benar cocok.
+- Jangan mengklaim kantor kecamatan sebagai alamat aktual responden.
+- Jika hanya bisa memakai titik representatif, labeli sebagai proxy dan jelaskan keterbatasannya.
+
+============================================================
+8. GOOGLE MAPS LIVE ROUTING — HASIL HARUS NYATA
+============================================================
+
+1. Audit konfigurasi backend/proxy, server, endpoint, environment variables, dan health check.
+2. Pastikan Places API dan Routes API yang diperlukan telah aktif dan billing/project siap.
+3. Jangan menyamakan Gemini API dengan Google Maps Platform API.
+4. Google Maps API key harus dipakai melalui backend proxy yang aman.
+5. Jangan menganggap tombol UI atau label "Google Maps connected" sebagai bukti request berhasil.
+6. Simpan metadata request dan response yang diperlukan untuk audit tanpa membocorkan secret.
+7. Ambil jarak jaringan dari field resmi provider yang sesuai, misalnya distanceMeters pada response Routes API. Ikuti dokumentasi API/SDK yang benar-benar digunakan.
+8. Jangan menggunakan jarak garis lurus/haversine sebagai jarak perjalanan.
+9. Jangan menggunakan angka mock atau hasil simulasi sebagai jarak resmi.
+10. Untuk transit, verifikasi detail langkah transit dan layanan yang benar-benar dikembalikan Maps.
+11. Jika Maps tidak memberikan detail operator/transfer yang cukup, tandai belum terverifikasi.
+12. Jika API key belum siap, nonaktifkan tombol LIVE dan jelaskan cara konfigurasi. Jangan diam-diam masuk ke mock.
+13. Dry-Run hanya untuk menguji klasifikasi, grouping, dan alur kerja tanpa jarak resmi.
+14. Semua hasil dry-run diberi watermark SIMULASI / BUKAN JARAK VALID.
+15. Hasil DRY_RUN_MOCK tidak boleh berstatus BERHASIL, tidak boleh masuk cache rute valid, dan tidak boleh diekspor sebagai jarak penelitian.
+
+============================================================
+9. AUDIT KHUSUS SELISIH JARAK — GOOGLE MAPS DEKAT, APLIKASI 50 KM
+============================================================
+
+Ini prioritas kritis. Saya tidak ingin jarak di aplikasi berbeda jauh dari rute yang benar di Google Maps.
+
+Lakukan audit sumber selisih jarak secara menyeluruh:
+- Apakah origin yang dipakai benar?
+- Apakah destination benar?
+- Apakah Place ID/koordinat cocok?
+- Apakah aplikasi menggunakan titik proxy yang terlalu jauh?
+- Apakah aplikasi memakai route alternatif yang tidak sesuai?
+- Apakah moda yang dipakai benar?
+- Apakah segmen multimoda berurutan?
+- Apakah jarak satu segmen terhitung dua kali?
+- Apakah ada segmen yang kembali ke kampus lalu dihitung lagi?
+- Apakah satuan meter dan kilometer salah dikonversi?
+- Apakah field jarak yang dibaca benar?
+- Apakah jarak dari beberapa kandidat dijumlahkan, bukan hanya kandidat terpilih?
+- Apakah cache fingerprint salah sehingga rute lokasi lain dipakai?
+- Apakah fallback mock/estimasi masih masuk ke jalur produksi?
+- Apakah data lama tertimpa hasil baru yang salah?
+
+Aturan validasi jarak:
+1. Simpan jarak provider dalam meter sebagai angka utama.
+2. Tampilkan kilometer = meter / 1000, dengan 2 angka desimal.
+3. Pastikan tidak ada konversi ganda atau penambahan satuan yang keliru.
+4. Untuk multimoda, total meter harus persis jumlah jarak segmen valid yang berurutan, tanpa duplikasi.
+5. Jarak rute jaringan tidak boleh lebih pendek daripada jarak garis lurus geodesik antara titik yang sama, dalam toleransi pembulatan wajar.
+6. Hitung dan tampilkan straight-line distance hanya sebagai alat pemeriksaan, bukan sebagai hasil jarak perjalanan.
+7. Gunakan rasio network distance terhadap straight-line distance untuk mendeteksi outlier.
+8. Jangan otomatis memotong jarak yang panjang. Jarak panjang harus diaudit, bukan direkayasa menjadi pendek.
+9. Jika jarak 50 km sedangkan peta menunjukkan rute sekitar 10–15 km, tahan hasil dan telusuri sumber perbedaan sebelum status BERHASIL.
+10. Tampilkan route polyline/peta jika tersedia agar pengguna dapat melihat jalur yang benar-benar dihitung.
+11. Tampilkan detail:
+    - asal dan koordinat;
+    - tujuan dan koordinat;
+    - moda;
+    - jarak provider;
+    - jarak per segmen;
+    - total hasil penjumlahan;
+    - jarak garis lurus pembanding;
+    - sumber data;
+    - precision tier;
+    - status validasi;
+    - alasan jika ditandai outlier.
+12. Jangan mengisi nilai gagal dengan 0 km, angka perkiraan, atau jarak dari rute lain.
+13. Jika titik asal hanya proxy, tampilkan jarak sebagai jarak dari titik proxy, bukan jarak aktual alamat responden.
+14. Untuk M-004 dan M-016, buat laporan audit sebelum/sesudah dan tunjukkan bukti perubahan.
+
+============================================================
+10. METODOLOGI PEMILIHAN RUTE
+============================================================
+
+Gunakan kebijakan RESPONDENT FIRST, DISTANCE SECOND:
+
+1. Prioritas utama: patuh terhadap moda dan pola perjalanan yang dinyatakan responden.
+2. Singkirkan kandidat yang tidak sesuai moda eksplisit atau tidak memenuhi urutan multimoda.
+3. Di antara kandidat yang patuh, pilih jarak jaringan terpendek yang valid.
+4. Jangan memilih rute tercepat jika metodologi mengutamakan jarak.
+5. Jangan mengganti moda eksplisit hanya demi jarak yang lebih pendek.
+6. Jika tidak ada kandidat yang patuh, tandai PERLU_REVIEW.
+7. Jika moda generik/inferred, cari layanan yang benar-benar tersedia dan pilih kandidat paling efisien dengan bukti.
+8. Simpan semua kandidat, jarak, kepatuhan moda, bukti layanan, dan alasan keputusan.
+9. Jangan menggunakan titik proxy untuk menghasilkan keputusan yang seolah-olah berdasarkan alamat aktual.
+10. Jangan mengklaim hasil terbaik jika data asal, moda, atau transfer belum cukup.
+
+============================================================
+11. AUDIT ULANG 86 RUTE REVIEW & DILEWATI
+============================================================
+
+Ambil daftar persis 86 rute yang ada di tab "Review & Dilewati" dari dataset aktif.
+
+Untuk setiap rute, catat:
+- ID rute
+- ID responden / nomor baris master
+- asal mentah
+- asal hasil resolusi
+- precision tier
+- moda mentah
+- moda terstandar
+- decision type EXPLICIT / INFERRED / AMBIGUOUS
+- alasan status sebelumnya
+- hasil pemeriksaan database/cache
+- apakah perlu Places API
+- apakah perlu Routes API
+- hasil akhir
+- alasan keputusan
+
+Keputusan:
+A. Asal jelas + moda jelas:
+   - cek database/cache;
+   - jika tidak ada cache valid, hitung Google Maps live.
+B. Asal wilayah jelas + moda jelas:
+   - gunakan titik representatif hanya jika metodologi mengizinkan;
+   - beri label PROXY dan tingkat presisi.
+C. Asal generik/tidak jelas:
+   - jangan membuang kuota;
+   - tandai PERLU_REVIEW atau DILEWATI dengan alasan.
+D. Moda generik:
+   - lakukan inferensi berbasis jaringan dan lokasi;
+   - tandai INFERRED dan jelaskan alasan.
+E. Moda eksplisit tetapi tidak ada layanan yang bisa diverifikasi:
+   - jangan mengganti moda diam-diam;
+   - tandai SERVICE_UNVERIFIED / PERLU_REVIEW.
+
+Jangan menghitung ulang hasil live/cache yang sudah valid. Fokus pada 86 rute dan hasil yang diketahui mock/salah/outlier.
+
+Di akhir, berikan jumlah:
+- dihitung live;
+- diambil dari cache;
+- berhasil dengan proxy;
+- tetap perlu review;
+- dilewati;
+- gagal API;
+- service tidak terverifikasi;
+- transfer belum terverifikasi.
+
+Semua 86 rute harus memiliki keputusan dan alasan. Jangan mengklaim selesai jika ada yang belum diperiksa.
+
+============================================================
+12. LOG API DAN PENGUKURAN KUOTA YANG JUJUR
+============================================================
+
+Pisahkan metrik:
+- Places API physical requests
+- Routes API physical requests
+- request per segmen multimoda
+- retry
+- failed request
+- cache hit
+- cache miss
+- dry-run internal
+- request per slot/project alias
+
+"Permintaan Sesi" harus menghitung request fisik yang benar-benar dikirim, bukan jumlah grup, jumlah simulasi, atau perkiraan.
+
+Catat:
+- timestamp
+- route ID
+- segment ID
+- slot alias/project label
+- API/service
+- endpoint/operation
+- cache hit/miss
+- request ID/correlation ID
+- response status/provider error code
+- retry count
+- durasi request
+- apakah request benar-benar dikirim
+
+Jangan mencatat API key.
+Jangan mengklaim penghematan API tanpa perbandingan cache hit dan request aktual.
+Buat log yang bisa dibandingkan dengan Google Cloud usage/billing metrics.
+
+============================================================
+13. UI SEDERHANA DAN MUDAH DIPAKAI
+============================================================
+
+Pertahankan UI yang bersih. Jangan memenuhi layar dengan terlalu banyak kartu.
+
+Menu utama:
+1. Upload Master
+2. Hitung Jarak
+3. Hasil & Unduh
+4. Pengaturan
+
+Di Pengaturan, kelompokkan:
+- API Key Manager (10 slot)
+- Status Server Proxy
+- Tujuan Penelitian
+- Waktu/Preferensi Routing
+- Cache dan Database
+- Impor/Ekspor Backup
+
+Di halaman Hitung Jarak, tampilkan:
+- Mode LIVE atau DRY-RUN secara jelas.
+- Slot/project aktif (alias saja, tanpa secret).
+- Status Places dan Routes API.
+- Jumlah grup rute.
+- Cache hit/miss.
+- Request API aktual.
+- Selesai, pending, review, gagal.
+- Tombol Mulai, Jeda Aman, Lanjutkan.
+- Peringatan bila ada rute proxy atau multimoda belum terverifikasi.
+
+Jangan menampilkan Dry-Run seolah-olah LIVE.
+Jangan membuat tombol LIVE aktif jika backend/API belum siap.
+
+============================================================
+14. OUTPUT EXCEL PROFESIONAL
+============================================================
+
+Buat XLSX final yang rapi dan siap dianalisis. Pertahankan seluruh baris dan kolom master asli, ID responden, urutan, serta relasi grup rute.
+
+Sheet wajib:
+
+1. MASTER_HASIL
+   - seluruh baris responden asli;
+   - semua kolom asli tetap ada;
+   - tambahan: ID Rute, Asal Mentah, Asal Terpakai, Presisi Asal, Place ID, Moda Mentah, Moda Terstandar, Decision Type, Confidence, Rute/Segmen, Jarak Total (km), Status, Sumber Hasil, Verifikasi Layanan, Verifikasi Transfer, Catatan.
+
+2. RINGKASAN
+   - total responden;
+   - total grup rute;
+   - berhasil live;
+   - berhasil cache;
+   - berhasil proxy;
+   - perlu review;
+   - dilewati;
+   - gagal;
+   - service/transfer belum terverifikasi;
+   - request Places/Routes aktual;
+   - cache hit/miss;
+   - distribusi moda.
+
+3. DETAIL_RUTE
+   - satu baris per grup rute;
+   - asal, tujuan, moda, kandidat, jarak, status, precision, sumber, keputusan.
+
+4. DETAIL_SEGMEN
+   - satu baris per segmen multimoda;
+   - ID rute, nomor segmen, moda, asal, tujuan, operator/line, jarak meter, jarak km, durasi informasi, status layanan, status transfer.
+
+5. AUDIT_REVIEW_86
+   - daftar 86 rute;
+   - keputusan akhir;
+   - sumber cache/live;
+   - apakah API dipanggil;
+   - alasan;
+   - tindak lanjut.
+
+6. LOG_API
+   - timestamp;
+   - ID rute;
+   - ID segmen;
+   - slot alias/project label;
+   - jenis request;
+   - cache hit/miss;
+   - retry;
+   - status provider;
+   - jumlah request fisik.
+
+Format:
+- Header profesional dan konsisten.
+- Freeze top row.
+- Auto-filter.
+- Lebar kolom disesuaikan.
+- Wrap text untuk catatan.
+- Format km 0,00.
+- Conditional formatting untuk status.
+- Jangan merge cell di area tabel.
+- Jangan ada responden ganda atau hilang.
+- Jangan mengubah data mentah.
+- Kolom jarak resmi harus kosong jika belum valid; jangan ekspor angka mock.
+- Tambahkan sheet README_METODOLOGI jika diperlukan untuk menjelaskan definisi status, proxy, sumber, dan keputusan moda.
+
+============================================================
+15. STATUS HASIL YANG TEGAS
+============================================================
+
+Gunakan status yang jelas, misalnya:
+- BERHASIL_GOOGLE_MAPS
+- BERHASIL_DARI_CACHE
+- BERHASIL_DENGAN_PROKSI
+- PERLU_REVIEW
+- DILEWATI
+- GAGAL_API
+- SERVICE_UNVERIFIED
+- TRANSFER_BELUM_TERVERIFIKASI
+- OUTLIER_JARAK
+- SIMULASI_BUKAN_HASIL_VALID
+
+Status BERHASIL hanya untuk hasil live/cache yang valid.
+Hasil proxy harus dibedakan dari alamat aktual.
+Hasil simulasi tidak boleh masuk status berhasil.
+
+============================================================
+16. PENGUJIAN WAJIB
+============================================================
+
+Tambahkan/jalankan test untuk:
+1. Maksimal 10 slot API dapat dikelola.
+2. Secret API key tidak muncul di browser storage, bundle, log, export, atau UI setelah disimpan.
+3. Mengganti slot aktif tidak menghapus IndexedDB/cache/checkpoint.
+4. API key invalid terdeteksi dengan benar.
+5. API belum aktif dan billing disabled dibedakan dari quota exceeded.
+6. Quota exceeded menjeda antrean dan tidak melakukan key rotation untuk mengakali kuota.
+7. Key rotation untuk konfigurasi/auth failure tidak mengulang rute yang sudah selesai.
+8. Key dalam project yang sama tidak dianggap menambah kuota project.
+9. Cache cocok menghasilkan 0 request Maps.
+10. Cache tidak cocok memicu request baru hanya setelah semua pemeriksaan cache.
+11. "A | B" memilih A sebagai opsi pertama.
+12. "A -> B" menjadi multimoda berurutan.
+13. Asal "rumah", "kec", "kecamatan" tanpa konteks tidak memicu pencarian API berulang.
+14. Bogor + transportasi umum massal dapat mengusulkan KRL dengan status INFERRED dan alasan.
+15. Moda eksplisit tidak boleh diganti diam-diam.
+16. Transfer segmen 1 harus sama dengan asal segmen 2.
+17. Tidak ada rantai multimoda yang berputar atau melompat.
+18. DRY_RUN_MOCK tidak pernah berstatus BERHASIL.
+19. M-004 tidak memakai 42,986 km dari mock sebagai hasil resmi.
+20. M-016 tidak mengklaim transfer berhasil tanpa bukti.
+21. Jarak total multimoda sama dengan penjumlahan segmen valid, tanpa duplikasi.
+22. Konversi meter ke km benar.
+23. Outlier jarak ditahan untuk audit, bukan otomatis dipendekkan.
+24. Penggantian API key tidak memulai ulang semua perhitungan.
+25. Excel memuat jumlah responden yang sama dengan master.
+26. Tidak ada responden hilang/ganda.
+27. Semua 86 rute mempunyai keputusan audit.
+28. Jumlah request aktual sama dengan log backend fisik.
+
+============================================================
+17. URUTAN IMPLEMENTASI
+============================================================
+
+Kerjakan berurutan dan jangan melompat:
+
+TAHAP 1 — AUDIT SOURCE
+- Temukan semua fungsi Dry-Run/Mock.
+- Temukan server proxy dan health check.
+- Temukan seluruh jalur Places/Routes.
+- Temukan cache JSON, IndexedDB, localStorage, route fingerprint.
+- Temukan fungsi pengelompokan responden.
+- Temukan fungsi parsing moda.
+- Temukan fungsi pembentukan segmen multimoda.
+- Temukan fungsi pemilihan titik asal/proxy.
+- Temukan fungsi konversi dan penjumlahan jarak.
+- Temukan export Excel.
+
+TAHAP 2 — API KEY MANAGER
+- Implementasikan 10 slot.
+- Implementasikan backend secret storage.
+- Implementasikan uji koneksi.
+- Implementasikan active/standby dan error classification.
+- Terapkan aturan quota dan failover yang aman.
+
+TAHAP 3 — CACHE-FIRST + RESUME
+- Database JSON terlebih dahulu.
+- IndexedDB berikutnya.
+- Cache Place dan Route.
+- Google Maps hanya untuk cache miss.
+- Checkpoint dan resume.
+- Pastikan ganti key tidak menghapus progres.
+
+TAHAP 4 — ROUTING INTELLIGENCE
+- Perbaiki parsing moda.
+- Perbaiki resolusi asal.
+- Perbaiki multimoda dan transfer.
+- Terapkan respondent first, distance second.
+- Verifikasi layanan/operator.
+- Perbaiki validasi jarak.
+
+TAHAP 5 — AUDIT 86 RUTE
+- Tinjau satu per satu.
+- Hitung live/cache hanya jika data cukup.
+- Tandai sisanya dengan alasan yang spesifik.
+- Audit M-004 dan M-016.
+
+TAHAP 6 — EXCEL
+- Implementasikan enam sheet wajib.
+- Pastikan data master utuh dan output bisa diaudit.
+
+TAHAP 7 — QUALITY CONTROL
+- Jalankan typecheck.
+- Jalankan test.
+- Jalankan build.
+- Perbaiki error.
+- Jangan mengarang hasil test/build jika tidak dijalankan.
+
+============================================================
+18. ACCEPTANCE CRITERIA — KAPAN DIANGGAP SELESAI
+============================================================
+
+Pekerjaan baru dianggap selesai jika:
+- Ada UI API Key Manager maksimal 10 slot.
+- Secret disimpan aman di backend, bukan browser.
+- Ada status koneksi dan tombol uji koneksi per slot.
+- Ada failover yang mematuhi batas kuota dan ketentuan Google.
+- Quota exhausted tidak menyebabkan key rotation untuk mengakali limit.
+- Mengganti key tidak mengulang project/perhitungan dari awal.
+- Database JSON dan IndexedDB selalu diperiksa sebelum Google Maps.
+- Hanya cache yang benar-benar cocok dan tervalidasi yang digunakan.
+- Moda responden dipertahankan sesuai jawaban.
+- Separator "|" dan panah "->" dibedakan dengan benar.
+- Multimoda mempunyai urutan segmen dan transfer yang benar.
+- Tidak ada jarak mock/sintetis sebagai hasil resmi.
+- Jarak aplikasi dapat ditelusuri ke response Google Maps atau cache live yang cocok.
+- Selisih jarak besar diperiksa dan dijelaskan.
+- 86 rute mempunyai keputusan audit.
+- M-004 dan M-016 diperbaiki atau ditahan secara jujur jika bukti belum cukup.
+- Excel rapi, lengkap, tidak kehilangan atau menggandakan responden.
+- Typecheck, test, dan build dilaporkan sesuai hasil nyata.
+
+============================================================
+19. LAPORAN AKHIR YANG WAJIB DIBERIKAN GEMINI
+============================================================
+
+Setelah implementasi, laporkan:
+
+A. Ringkasan perubahan nyata.
+B. Daftar file source code yang diubah.
+C. Penjelasan API Key Manager 10 slot dan lokasi penyimpanan secret.
+D. Cara memasukkan Google Maps API key ke backend secara aman.
+E. API Google Maps yang harus diaktifkan dan cara menguji koneksi.
+F. Penjelasan aturan rotasi key, quota exhausted, dan resume.
+G. Bukti bahwa database/cache diperiksa sebelum request Maps.
+H. Jumlah 86 rute: live, cache, proxy, review, skipped, failed.
+I. Audit M-004 sebelum/sesudah.
+J. Audit M-016 sebelum/sesudah.
+K. Contoh perbandingan jarak Google Maps dengan hasil aplikasi dan sumber jaraknya.
+L. Jumlah request Places dan Routes yang benar-benar dikirim.
+M. Hasil typecheck, test, dan build.
+N. File Excel final yang siap diunduh.
+O. Hal yang belum bisa diselesaikan karena API key, billing, backend, atau keterbatasan provider.
+
+JANGAN PERNAH:
+- Mengarang API key atau status koneksi.
+- Mengklaim API aktif tanpa tes nyata.
+- Mengklaim request Maps sukses jika hanya dry-run.
+- Mengarang jarak, halte, operator, transfer, atau koordinat.
+- Mengganti moda eksplisit responden diam-diam.
+- Menggunakan proxy sebagai alamat aktual.
+- Menggunakan mock sebagai hasil penelitian.
+- Mengulang seluruh perhitungan hanya karena key berubah.
+- Mengakali kuota atau billing dengan rotasi key.
+- Menghapus hasil valid, backup, cache, atau data master.
+
+PRINSIP AKHIR:
+AKURASI PENELITIAN > KEBENARAN DATA > EFISIENSI API > KECEPATAN > TAMPILAN.
+
+Lebih baik aplikasi menahan satu rute dan menjelaskan alasannya daripada menghasilkan angka cepat tetapi salah. Saya ingin aplikasi otomatis dan cerdas, tetapi semua hasil harus bisa dilacak, diverifikasi, dan dipertanggungjawabkan.

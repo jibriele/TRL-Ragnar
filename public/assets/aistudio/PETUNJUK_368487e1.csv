@@ -1,0 +1,17 @@
+WORKLIST GOOGLE MAPS — SURVEI TRANSPORTASI UNIVERSITAS TRISAKTI,
+Sumber,Master_Data_Survei_Transportasi_Trisakti(3).xlsx / Master_Data_Gabungan
+Responden valid,793
+Kelompok rute unik,485
+Lokasi kecamatan teridentifikasi,590
+Lokasi kota/kabupaten saja,180
+Lokasi tidak spesifik/perlu klarifikasi,23
+Cara pakai 1,Upload workbook ini ke Gemini. Minta baca DAFTAR_RUTE dan MAPPING_RESPONDEN.
+Cara pakai 2,Mulai hanya baris dengan Prioritas_Rute = SIAP DICARI DENGAN PROKSI KECAMATAN.
+Cara pakai 3,"Untuk kota/kabupaten saja, usulkan titik representatif dan tunggu persetujuan; jangan otomatis memilih pusat kota."
+Cara pakai 4,"Untuk lokasi tidak spesifik, jangan cari rute; tandai BUTUH KLARIFIKASI."
+Cara pakai 5,Cari rute satu arah ke Universitas Trisakti Kampus A. Pisahkan setiap moda/segmen.
+Cara pakai 6,"Kerjakan 5–10 ID_Rute per batch, simpan progres, lalu lanjut batch berikutnya."
+Privasi,"Tidak memuat nama, email, NIM/NIK, atau timestamp responden; hanya ID_Master anonim dan data perjalanan."
+Tujuan,"Universitas Trisakti Kampus A, Jl. Kyai Tapa No. 1, Grogol, Jakarta Barat, Indonesia."
+Metode titik asal,"Untuk kecamatan teridentifikasi, gunakan titik proksi konsisten (misalnya Kantor Kecamatan atau titik representatif yang disetujui); catat nama titiknya."
+Batasan,"Google Maps tidak selalu menampilkan jarak km per segmen transit/kereta. Jika tidak ditampilkan, tulis TIDAK TERSEDIA; jangan mengarang."
