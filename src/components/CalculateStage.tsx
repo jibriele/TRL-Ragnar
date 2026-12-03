@@ -1,4 +1,4 @@
-import {useRef, useState, type ChangeEvent} from 'react';
+import {useRef, type ChangeEvent} from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -13,6 +13,7 @@ import {
   Settings,
   Square,
 } from 'lucide-react';
+import type {DashboardProgressSummary} from '../automation/jobScheduler';
 import type {
   ApiSlotsSummaryResponse,
   NonSecretAppSettings,
@@ -26,6 +27,7 @@ import type {ProviderHealthStatus} from '../provider/googleMapsGateway';
 interface CalculateStageProps {
   preflight: PreflightSummary;
   portableSummary: PortableStatusSummary;
+  dashboardSummary?: DashboardProgressSummary;
   checkpoint: WorkspaceCheckpoint | null;
   settings: NonSecretAppSettings;
   providerHealth: ProviderHealthStatus | null;
@@ -36,6 +38,7 @@ interface CalculateStageProps {
   exportLicensePolicy: ProviderExportLicensePolicy;
   onChangeExportLicensePolicy: (policy: ProviderExportLicensePolicy) => void;
   onStartBatch: (useDryRun: boolean) => void;
+  onReprocessHeldTransitRoutes?: () => void;
   onPauseBatch: () => void;
   onCancelBatch: () => void;
   onTestActiveSlot?: () => void;
@@ -49,6 +52,7 @@ interface CalculateStageProps {
 export function CalculateStage({
   preflight,
   portableSummary,
+  dashboardSummary,
   checkpoint,
   settings,
   providerHealth,
@@ -59,6 +63,7 @@ export function CalculateStage({
   exportLicensePolicy,
   onChangeExportLicensePolicy,
   onStartBatch,
+  onReprocessHeldTransitRoutes,
   onPauseBatch,
   onCancelBatch,
   onTestActiveSlot,
@@ -69,20 +74,65 @@ export function CalculateStage({
   onGoToResults,
 }: CalculateStageProps) {
   const portableInputRef = useRef<HTMLInputElement>(null);
-  const [confirmLiveStart, setConfirmLiveStart] = useState(false);
 
   const progressPct = portableSummary.progressPct;
+  const qc = checkpoint?.queueCounts;
+
+  const totalRespondentsCount = dashboardSummary?.totalRespondents ?? portableSummary.totalRespondents;
+  const modeClassifiedCount =
+    dashboardSummary?.modeClassifiedCount ??
+    Math.max(
+      0,
+      totalRespondentsCount -
+        ((qc?.REVIEW_REQUIRED ?? portableSummary.needsReview) +
+          (qc?.SKIPPED_INVALID_ORIGIN ?? 0))
+    );
+  const readyToCalculateCount =
+    dashboardSummary?.readyToCalculateCount ??
+    (qc
+      ? (qc.ROUTE_READY || 0) +
+        (qc.MODE_CLASSIFIED || 0) +
+        (qc.CLASSIFIED_READY || 0) +
+        (qc.QUEUED || 0)
+      : portableSummary.notCalculated +
+        portableSummary.interruptedResumable +
+        portableSummary.simulationOnly +
+        portableSummary.needsRecalculation);
+  const processingCount = dashboardSummary?.processingCount ?? (qc?.PROCESSING || 0);
+  const completedValidCount =
+    dashboardSummary?.completedValidCount ??
+    (qc ? qc.COMPLETED_VALID : portableSummary.completedValid);
+  const completedProxyCount =
+    dashboardSummary?.completedProxyCount ?? (qc?.COMPLETED_PROXY_ESTIMATE || 0);
+  const partialResultCount =
+    dashboardSummary?.partialResultCount ?? (qc?.PARTIAL_RESULT || 0);
+  const reviewAndSkippedCount =
+    (dashboardSummary?.reviewRequiredCount ??
+      (qc?.REVIEW_REQUIRED ??
+        portableSummary.needsReview +
+          portableSummary.serviceOrTransferUnverified +
+          portableSummary.notExportable)) +
+    (dashboardSummary?.skippedInvalidOriginCount ?? (qc?.SKIPPED_INVALID_ORIGIN || 0));
+  const failedCount =
+    dashboardSummary?.failedCount ??
+    ((qc?.FAILED_RETRYABLE ?? portableSummary.failedRetryable) +
+      (qc?.FAILED_FINAL ?? portableSummary.failedFinal));
+  const remainingExecutableRespondents =
+    dashboardSummary?.remainingExecutableRespondents ?? portableSummary.autoQueueRespondents;
+  const remainingExecutableJobs =
+    dashboardSummary?.remainingExecutableJobs ??
+    (checkpoint?.pendingJobs ?? portableSummary.autoQueueUniqueGroups);
 
   const isPaused = checkpoint?.batchState === 'PAUSED';
   const isCancelled = checkpoint?.batchState === 'CANCELLED';
   const isCompleted =
     checkpoint?.batchState === 'COMPLETED' &&
-    (checkpoint?.pendingJobs || 0) === 0 &&
-    portableSummary.autoQueueRespondents === 0;
+    remainingExecutableJobs === 0 &&
+    remainingExecutableRespondents === 0;
   const hasRemaining =
-    portableSummary.autoQueueRespondents > 0 ||
+    remainingExecutableRespondents > 0 ||
+    remainingExecutableJobs > 0 ||
     preflight.apiJobsNeeded > 0 ||
-    (checkpoint?.pendingJobs || 0) > 0 ||
     portableSummary.failedRetryable > 0;
   const hasPriorProgress =
     isPaused ||
@@ -150,69 +200,115 @@ export function CalculateStage({
         </div>
       </div>
 
-      {/* Required Section K Respondent Status Strip */}
-      <div className="grid grid-cols-2 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white sm:grid-cols-6 sm:divide-x sm:divide-y-0">
-        <div className="p-4">
-          <div className="text-xs font-medium text-slate-500">Total Responden</div>
+      {/* 10 Real Execution & Queue Status Counters */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">1. Total Responden</div>
           <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
-            {portableSummary.totalRespondents.toLocaleString('id-ID')}
+            {totalRespondentsCount.toLocaleString('id-ID')}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
-            {preflight.uniqueRouteGroups} grup unik
+            {preflight.uniqueRouteGroups} grup unik · {preflight.duplicateRowsSaved} hemat
           </div>
         </div>
-        <div className="p-4">
-          <div className="text-xs font-medium text-slate-500">Sudah Dihitung Valid</div>
-          <div className="mt-1 font-display text-2xl font-bold text-emerald-700 tabular-nums">
-            {portableSummary.completedValid.toLocaleString('id-ID')}
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">2. Teridentifikasi Moda</div>
+          <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
+            {modeClassifiedCount.toLocaleString('id-ID')}
           </div>
-          <div className="mt-0.5 text-[11px] text-emerald-700">Otomatis dilewati</div>
+          <div className="mt-0.5 text-[11px] text-slate-500">Moda &amp; segmen siap</div>
         </div>
-        <div className="p-4">
-          <div className="text-xs font-medium text-slate-500">Antrean Siap (QUEUED)</div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">3. Siap Dihitung</div>
           <div className="mt-1 font-display text-2xl font-bold text-[#1E3A8A] tabular-nums">
-            {(
-              checkpoint?.queueCounts
-                ? checkpoint.queueCounts.QUEUED +
-                  checkpoint.queueCounts.CLASSIFIED_READY +
-                  checkpoint.queueCounts.PROCESSING
-                : portableSummary.notCalculated +
-                  portableSummary.interruptedResumable +
-                  portableSummary.simulationOnly +
-                  portableSummary.needsRecalculation
-            ).toLocaleString('id-ID')}
+            {readyToCalculateCount.toLocaleString('id-ID')}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
-            {checkpoint?.pendingJobs ?? portableSummary.autoQueueUniqueGroups} grup antrean
-          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500">ROUTE_READY / QUEUED</div>
         </div>
-        <div className="p-4">
-          <div className="text-xs font-medium text-slate-500">Gagal Sementara</div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">4. Sedang Diproses</div>
+          <div className="mt-1 font-display text-2xl font-bold text-indigo-700 tabular-nums">
+            {processingCount.toLocaleString('id-ID')}
+          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500">Eksekusi berjalan</div>
+        </div>
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5">
+          <div className="text-[11px] font-medium text-emerald-800">5. Selesai Valid</div>
+          <div className="mt-1 font-display text-2xl font-bold text-emerald-700 tabular-nums">
+            {completedValidCount.toLocaleString('id-ID')}
+          </div>
+          <div className="mt-0.5 text-[11px] text-emerald-700">Non-proksi · {progressPct}% total</div>
+        </div>
+        <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-3.5">
+          <div className="text-[11px] font-medium text-amber-800">6. Selesai Estimasi Proksi</div>
           <div className="mt-1 font-display text-2xl font-bold text-amber-700 tabular-nums">
-            {portableSummary.failedRetryable.toLocaleString('id-ID')}
+            {completedProxyCount.toLocaleString('id-ID')}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">Layak coba ulang</div>
+          <div className="mt-0.5 text-[11px] text-amber-800">COMPLETED_PROXY_ESTIMATE</div>
         </div>
-        <div className="p-4">
-          <div className="text-xs font-medium text-slate-500">Perlu Review</div>
-          <div className="mt-1 font-display text-2xl font-bold text-rose-700 tabular-nums">
-            {(
-              portableSummary.needsReview +
-              portableSummary.serviceOrTransferUnverified +
-              portableSummary.failedFinal +
-              portableSummary.notExportable
-            ).toLocaleString('id-ID')}
+        <div className="rounded-xl border border-orange-200 bg-orange-50/40 p-3.5">
+          <div className="text-[11px] font-medium text-orange-800">7. Hasil Parsial</div>
+          <div className="mt-1 font-display text-2xl font-bold text-orange-700 tabular-nums">
+            {partialResultCount.toLocaleString('id-ID')}
+          </div>
+          <div className="mt-0.5 text-[11px] text-orange-800">Segmen sebagian tersimpan</div>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">8. Perlu Review / Dilewati</div>
+          <div className="mt-1 font-display text-2xl font-bold text-slate-700 tabular-nums">
+            {reviewAndSkippedCount.toLocaleString('id-ID')}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500">Ditahan sebelum API</div>
         </div>
-        <div className="p-4">
-          <div className="text-xs font-medium text-slate-500">Progress Valid</div>
-          <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
-            {portableSummary.progressPct}%
+        <div className="rounded-xl border border-rose-200 bg-rose-50/40 p-3.5">
+          <div className="text-[11px] font-medium text-rose-800">9. Gagal</div>
+          <div className="mt-1 font-display text-2xl font-bold text-rose-700 tabular-nums">
+            {failedCount.toLocaleString('id-ID')}
           </div>
-          <div className="mt-0.5 text-[11px] text-emerald-700 tabular-nums">
-            {preflight.duplicateRowsSaved} duplikat dihemat
+          <div className="mt-0.5 text-[11px] text-rose-700">
+            {portableSummary.failedRetryable} retryable · {portableSummary.failedFinal} final
           </div>
+        </div>
+        <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3.5">
+          <div className="text-[11px] font-medium text-[#1E3A8A]">10. Sisa Antrean Siap Jalan</div>
+          <div className="mt-1 font-display text-2xl font-bold text-[#1E3A8A] tabular-nums">
+            {remainingExecutableRespondents.toLocaleString('id-ID')}
+          </div>
+          <div className="mt-0.5 text-[11px] text-[#1E3A8A] tabular-nums">
+            {remainingExecutableJobs} grup antrean
+          </div>
+        </div>
+      </div>
+
+      {/* Separated Job Lifecycle Strip (READY vs QUEUED vs PROCESSING vs COMPLETED + Held Transit) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-2 text-[11px] text-slate-600">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono">
+          <span>
+            READY: <strong className="text-slate-900">{dashboardSummary?.readyJobsCount ?? 0}</strong>
+          </span>
+          <span>
+            QUEUED: <strong className="text-[#1E3A8A]">{dashboardSummary?.queuedJobsCount ?? 0}</strong>
+          </span>
+          <span>
+            PROCESSING: <strong className="text-indigo-700">{dashboardSummary?.processingJobsCount ?? 0}</strong>
+          </span>
+          <span>
+            COMPLETED: <strong className="text-emerald-700">{dashboardSummary?.completedJobsCount ?? 0}</strong>
+          </span>
+          {(dashboardSummary?.heldTransitRecoverableCount ?? 0) > 0 && (
+            <span>
+              HELD TRANSIT:{' '}
+              <strong className="text-amber-800">
+                {dashboardSummary?.heldTransitRecoverableCount} responden
+              </strong>
+            </span>
+          )}
+        </div>
+        <div className="text-[11px] text-slate-500">
+          Auto-Run Setelah Import:{' '}
+          <strong className={settings.autoRunAfterImport ? 'text-emerald-700' : 'text-slate-700'}>
+            {settings.autoRunAfterImport ? 'AKTIF' : 'NONAKTIF (Manual)'}
+          </strong>
         </div>
       </div>
 
@@ -530,72 +626,59 @@ export function CalculateStage({
           {/* Primary Execution Buttons (Section K) */}
           <div className="mt-5 space-y-3 border-t border-slate-100 pt-5">
             {!isRunning ? (
-              <div className="space-y-2.5">
-                {confirmLiveStart ? (
-                  <div className="space-y-2.5 rounded-lg border border-blue-200 bg-blue-50/70 p-3.5 text-xs">
-                    <div className="font-semibold text-[#1E3A8A]">
-                      Konfirmasi Lanjutkan Perhitungan LIVE
-                    </div>
-                    <p className="text-slate-700">
-                      Sistem akan <strong>melewati {portableSummary.completedValid} responden valid</strong>{' '}
-                      (0 API call) dan memproses{' '}
-                      <strong>
-                        {portableSummary.autoQueueRespondents} responden belum selesai (
-                        {portableSummary.autoQueueUniqueGroups} grup rute unik)
-                      </strong>
-                      {checkpoint?.nextPendingRespondentId
-                        ? ` mulai dari ${checkpoint.nextPendingRespondentId}`
-                        : ''}
-                      . {portableSummary.needsReview + portableSummary.failedFinal} responden review/final
-                      tetap ditahan.
-                    </p>
-                    <div className="flex flex-wrap items-center gap-2">
+              <div className="space-y-2">
+                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                  <button
+                    type="button"
+                    disabled={!hasProxyKey || isTestingSlot || (!hasRemaining && isCompleted)}
+                    onClick={() => onStartBatch(false)}
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#1E3A8A] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+                  >
+                    {hasPriorProgress ? <RefreshCw className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                    <span>
+                      {isCompleted && !hasRemaining
+                        ? 'SEMUA ANTREAN SELESAI'
+                        : hasPriorProgress
+                          ? 'LANJUTKAN PERHITUNGAN'
+                          : 'MULAI PERHITUNGAN'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onStartBatch(true)}
+                    className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-3 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50"
+                  >
+                    <Play className="h-3.5 w-3.5 text-slate-600" />
+                    <span>Simulasi Dry-Run (0 API Call)</span>
+                  </button>
+                </div>
+                {(dashboardSummary?.heldTransitRecoverableCount ?? 0) > 0 &&
+                  onReprocessHeldTransitRoutes && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5">
+                      <div className="text-[11px] text-amber-950">
+                        Ditemukan{' '}
+                        <strong>{dashboardSummary?.heldTransitRecoverableCount} responden</strong>{' '}
+                        berstatus <code>SERVICE_UNVERIFIED</code> /{' '}
+                        <code>TRANSFER_BELUM_TERVERIFIKASI</code> yang dapat dibuka ulang ke antrean{' '}
+                        <code>QUEUED</code> dengan aturan registri terbaru (hasil valid &amp; segmen parsial tetap aman).
+                      </div>
                       <button
                         type="button"
-                        onClick={() => {
-                          setConfirmLiveStart(false);
-                          onStartBatch(false);
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A8A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF]"
+                        disabled={isRunning}
+                        onClick={onReprocessHeldTransitRoutes}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-amber-400 bg-white px-3 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
                       >
-                        <Play className="h-3.5 w-3.5" />
-                        <span>Ya, Lanjutkan Dari Checkpoint</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmLiveStart(false)}
-                        className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                      >
-                        Batal
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>
+                          REPROCESS HELD TRANSIT ROUTES ({dashboardSummary?.heldTransitRecoverableCount})
+                        </span>
                       </button>
                     </div>
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-                    <button
-                      type="button"
-                      disabled={!hasProxyKey || isTestingSlot || (!hasRemaining && isCompleted)}
-                      onClick={() => setConfirmLiveStart(true)}
-                      className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#1E3A8A] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
-                    >
-                      {hasPriorProgress ? <RefreshCw className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                      <span>
-                        {isCompleted && !hasRemaining
-                          ? 'SEMUA ANTREAN SELESAI'
-                          : hasPriorProgress
-                            ? 'LANJUTKAN PERHITUNGAN'
-                            : 'MULAI HITUNG YANG BELUM SELESAI'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onStartBatch(true)}
-                      className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-3 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50"
-                    >
-                      <Play className="h-3.5 w-3.5 text-slate-600" />
-                      <span>Simulasi Dry-Run (0 API Call)</span>
-                    </button>
-                  </div>
+                  )}
+                {hasRemaining && (
+                  <p className="text-[11px] text-slate-500">
+                    Sekali klik langsung menguras seluruh antrean siap hitung ({remainingExecutableRespondents} responden · {remainingExecutableJobs} grup unik), melewati {portableSummary.completedValid} hasil valid secara otomatis.
+                  </p>
                 )}
               </div>
             ) : (

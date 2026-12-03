@@ -1,5 +1,7 @@
 import {
+  ALGORITHM_VERSION,
   DEFAULT_CACHE_TTL_DAYS,
+  TRANSIT_REGISTRY_VERSION,
   type ApiServiceProbeResult,
   type ApiServiceProbeState,
   type ApiSlotId,
@@ -9,7 +11,9 @@ import {
   type CanonicalModeId,
   type CanonicalPlace,
   type DepartureTimeProfile,
+  type EvaluatedHubCandidateRecord,
   type GeographicResolution,
+  type HubVerificationTier,
   type ModeSegmentPlan,
   type OriginPrecisionClass,
   type PhysicalApiLogRecord,
@@ -19,14 +23,19 @@ import {
   type RouteCandidateInput,
   type RouteSegmentResult,
   type SecretManagerHealthView,
+  type SegmentCacheEntry,
+  type ServiceVerificationTier,
 } from '../domain/types';
 import {
   getAvailableTransitServicesForRegion,
   getTransitServiceByCanonicalMode,
+  JABODETABEK_CURATED_ACCESS_HUBS,
   verifyInterSegmentTransfer,
   verifyTransitServiceEvidence,
 } from '../intelligence/transitRegistry';
 import {computeGeodesicMeters} from '../routing/distanceValidation';
+import {buildSegmentFingerprint, buildSegmentPlaceKey} from '../routing/routeGrouping';
+import {buildDepartureProfileKey} from '../routing/routePolicy';
 
 export const DEFAULT_TRISAKTI_DESTINATION: CanonicalPlace = {
   placeId: 'ChIJIb9r3Vz2aS4RBnoMDT-C5Ow',
@@ -161,10 +170,10 @@ export function buildUserActionHint(
       return 'PROJECT_CONFIGURATION_ERROR: Pembatasan key/IP/referrer atau konfigurasi Google Cloud project menolak permintaan server proxy. Pastikan key server tidak memakai HTTP referrer restriction dan mengizinkan Places API (New) & Routes API.';
     case 'QUOTA_EXCEEDED':
     case 'QUOTA':
-      return 'QUOTA_EXCEEDED: Kuota Google Maps Platform pada project slot ini habis. Sistem menjeda batch tanpa rotasi otomatis; tunggu pemulihan kuota atau pilih slot project berbeda secara sah di Pengaturan.';
+      return 'QUOTA_EXCEEDED: Kuota Google Maps Platform pada project slot ini habis. Jika tersedia slot standby pada project berbeda yang terverifikasi, sistem akan melakukan failover otomatis; jika tidak tersedia, batch dijeda aman.';
     case 'RATE_LIMITED':
     case 'RATE_LIMIT':
-      return 'RATE_LIMITED: Batas laju QPS tercapai. Sistem menerapkan backoff pada slot yang sama (tanpa rotasi key otomatis); lanjutkan batch atau turunkan Max Concurrency.';
+      return 'RATE_LIMITED: Batas laju QPS tercapai. Sistem menerapkan backoff pada slot aktif dan dapat berpindah otomatis ke slot standby project berbeda jika tersedia.';
     case 'NETWORK_TIMEOUT':
       return 'NETWORK_TIMEOUT: Permintaan ke server Google Maps melebihi batas waktu. Progres aman di checkpoint dan antrean dapat dilanjutkan otomatis.';
     case 'NETWORK_TEMPORARY_ERROR':
@@ -894,7 +903,7 @@ export class ServerProxyMapsGateway implements RouteProviderGateway {
                 name?: string;
                 nameShort?: string;
                 agencies?: Array<{name?: string}>;
-                vehicle?: {type?: string};
+                vehicle?: {type?: string; name?: {text?: string}};
               };
             };
           }>;
@@ -1045,12 +1054,20 @@ const KNOWN_JABODETABEK_ANCHORS: Array<{
   baseRoadMetersToTrisakti: number;
 }> = [
   {
+    keywords: ['jelambar', 'wijaya kusuma'],
+    displayName: 'Jelambar, Grogol Petamburan, Jakarta Barat',
+    formattedAddress: 'Jelambar, Kecamatan Grogol Petamburan, Kota Jakarta Barat, DKI Jakarta',
+    lat: -6.1612,
+    lng: 106.7834,
+    baseRoadMetersToTrisakti: 4298,
+  },
+  {
     keywords: ['grogol', 'tomang', 'tanjung duren'],
     displayName: 'Grogol Petamburan, Jakarta Barat',
     formattedAddress: 'Grogol Petamburan, Kota Jakarta Barat, DKI Jakarta',
     lat: -6.165,
     lng: 106.785,
-    baseRoadMetersToTrisakti: 1950,
+    baseRoadMetersToTrisakti: 5631,
   },
   {
     keywords: ['tegal alur', 'kalideres', 'prepedan', 'pegadungan', 'semenan', 'kamal'],
@@ -1163,6 +1180,29 @@ const KNOWN_JABODETABEK_ANCHORS: Array<{
     lat: -6.302,
     lng: 106.664,
     baseRoadMetersToTrisakti: 26300,
+  },
+  {
+    keywords: [
+      'kabupaten tangerang',
+      'kantor bupati tangerang',
+      'tigaraksa',
+      'cikupa',
+      'balaraja',
+      'curug',
+      'legok',
+      'pasar kemis',
+      'kelapa dua',
+      'sepatan',
+      'panongan',
+      'pagedangan',
+      'kosambi',
+      'rajeg',
+    ],
+    displayName: 'Kantor Bupati Tangerang (Tigaraksa), Kabupaten Tangerang',
+    formattedAddress: 'Tigaraksa, Kabupaten Tangerang, Banten',
+    lat: -6.2700317,
+    lng: 106.484414,
+    baseRoadMetersToTrisakti: 43893,
   },
   {
     keywords: ['kota tangerang', 'karawaci', 'cipondoh', 'ciledug', 'tangerang'],
@@ -1287,17 +1327,26 @@ export class MockMapsGateway implements RouteProviderGateway {
   }
 
   private estimateBaseMeters(origin: CanonicalPlace, destination: CanonicalPlace): number {
+    const geo = computeGeodesicMeters(origin.lat, origin.lng, destination.lat, destination.lng);
     const destIsTrisakti =
       destination.placeId === DEFAULT_TRISAKTI_DESTINATION.placeId ||
       destination.displayName.toLowerCase().includes('trisakti');
     if (destIsTrisakti) {
       const labelLower = `${origin.displayName} ${origin.formattedAddress}`.toLowerCase();
-      const matched = KNOWN_JABODETABEK_ANCHORS.find((a) =>
-        a.keywords.some((kw) => labelLower.includes(kw))
-      );
-      if (matched) return matched.baseRoadMetersToTrisakti;
+      let matched: (typeof KNOWN_JABODETABEK_ANCHORS)[number] | undefined;
+      let bestKwLen = -1;
+      for (const anchor of KNOWN_JABODETABEK_ANCHORS) {
+        for (const kw of anchor.keywords) {
+          if (labelLower.includes(kw) && kw.length > bestKwLen) {
+            bestKwLen = kw.length;
+            matched = anchor;
+          }
+        }
+      }
+      if (matched) {
+        return Math.max(matched.baseRoadMetersToTrisakti, Math.round(geo * 1.18));
+      }
     }
-    const geo = computeGeodesicMeters(origin.lat, origin.lng, destination.lat, destination.lng);
     const rough = Math.round(geo * 1.24);
     return Math.max(450, Math.min(85000, rough));
   }
@@ -1532,91 +1581,35 @@ export class MockMapsGateway implements RouteProviderGateway {
 // ============================================================================
 
 interface CanonicalTransferAnchor {
+  hubId: string;
   hubName: string;
+  coordinateSource: string;
+  geodesicFromOriginMeters: number;
   place: CanonicalPlace;
 }
 
-interface OriginAccessStationSpec {
-  id: string;
-  name: string;
-  address: string;
-  lat: number;
-  lng: number;
-  modes: CanonicalModeId[];
-}
-
-/**
- * Curated Jabodetabek origin-side public transport access hubs (stations / haltes / terminals)
- * used strictly when a respondent's ACCESS_FEEDER segment feeds a public transport MAIN_MODE leg.
- */
-const JABODETABEK_ACCESS_HUBS: OriginAccessStationSpec[] = [
-  // KRL Commuter Line access stations
-  {id: 'krl_bogor', name: 'Stasiun KRL Bogor', address: 'Jl. Nyi Raja Permas, Kota Bogor', lat: -6.5955, lng: 106.7906, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
-  {id: 'krl_bojong_gede', name: 'Stasiun KRL Bojong Gede', address: 'Bojong Gede, Kabupaten Bogor', lat: -6.4932, lng: 106.7949, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
-  {id: 'krl_depok_baru', name: 'Stasiun KRL Depok Baru', address: 'Jl. Stasiun Depok Baru, Pancoran Mas, Kota Depok', lat: -6.3910, lng: 106.8217, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
-  {id: 'krl_ui', name: 'Stasiun KRL Universitas Indonesia', address: 'Beji, Kota Depok', lat: -6.3606, lng: 106.8318, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
-  {id: 'krl_pasar_minggu', name: 'Stasiun KRL Pasar Minggu', address: 'Pasar Minggu, Jakarta Selatan', lat: -6.2844, lng: 106.8444, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
-  {id: 'krl_bekasi_timur', name: 'Stasiun KRL Bekasi Timur', address: 'Bekasi Timur, Kota Bekasi', lat: -6.2452, lng: 107.0191, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
-  {id: 'krl_bekasi', name: 'Stasiun KRL Bekasi', address: 'Jl. Ir. H. Juanda, Bekasi Selatan, Kota Bekasi', lat: -6.2362, lng: 106.9994, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
-  {id: 'krl_cakung', name: 'Stasiun KRL Cakung', address: 'Cakung, Jakarta Timur', lat: -6.2194, lng: 106.9522, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
-  {id: 'krl_rawa_buntu', name: 'Stasiun KRL Rawa Buntu (BSD)', address: 'Serpong, Kota Tangerang Selatan', lat: -6.3144, lng: 106.6762, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
-  {id: 'krl_sudimara', name: 'Stasiun KRL Sudimara (Ciputat/Bintaro)', address: 'Ciputat, Kota Tangerang Selatan', lat: -6.2969, lng: 106.7128, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
-  {id: 'krl_tangerang', name: 'Stasiun KRL Tangerang', address: 'Sukarasa, Kota Tangerang', lat: -6.1766, lng: 106.6327, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC']},
-  {id: 'krl_poris', name: 'Stasiun KRL Poris', address: 'Batuceper, Kota Tangerang', lat: -6.1704, lng: 106.6808, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
-  {id: 'krl_kalideres', name: 'Stasiun KRL Kalideres', address: 'Kalideres, Jakarta Barat', lat: -6.1653, lng: 106.7042, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
-  {id: 'krl_taman_kota', name: 'Stasiun KRL Taman Kota', address: 'Kembangan / Cengkareng, Jakarta Barat', lat: -6.1578, lng: 106.7564, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
-  {id: 'krl_tanjung_priok', name: 'Stasiun KRL Tanjung Priok', address: 'Tanjung Priok, Jakarta Utara', lat: -6.1107, lng: 106.8814, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
-  {id: 'krl_manggarai', name: 'Stasiun KRL Manggarai', address: 'Tebet, Jakarta Selatan', lat: -6.2099, lng: 106.8502, modes: ['KRL_COMMUTER', 'RAIL_GENERIC']},
-
-  // MRT Jakarta access stations
-  {id: 'mrt_lebak_bulus', name: 'Stasiun MRT Lebak Bulus Grab', address: 'Cilandak, Jakarta Selatan', lat: -6.2894, lng: 106.7749, modes: ['MRT_JAKARTA', 'RAIL_GENERIC']},
-  {id: 'mrt_fatmawati', name: 'Stasiun MRT Fatmawati Indomaret', address: 'Cilandak, Jakarta Selatan', lat: -6.2925, lng: 106.7926, modes: ['MRT_JAKARTA']},
-  {id: 'mrt_blok_m', name: 'Stasiun MRT Blok M BCA', address: 'Kebayoran Baru, Jakarta Selatan', lat: -6.2444, lng: 106.7981, modes: ['MRT_JAKARTA']},
-  {id: 'mrt_senayan', name: 'Stasiun MRT Senayan Mastercard', address: 'Kebayoran Baru, Jakarta Selatan', lat: -6.2266, lng: 106.8025, modes: ['MRT_JAKARTA']},
-
-  // LRT Jabodebek & LRT Jakarta access stations
-  {id: 'lrt_jb_harjamukti', name: 'Stasiun LRT Jabodebek Harjamukti (Cibubur)', address: 'Cimanggis, Kota Depok', lat: -6.3736, lng: 106.8950, modes: ['LRT_JABODEBEK']},
-  {id: 'lrt_jb_jatimulya', name: 'Stasiun LRT Jabodebek Jatimulya (Bekasi Timur)', address: 'Tambun Selatan, Bekasi', lat: -6.2597, lng: 107.0189, modes: ['LRT_JABODEBEK']},
-  {id: 'lrt_jb_bekasi_barat', name: 'Stasiun LRT Jabodebek Bekasi Barat', address: 'Bekasi Selatan, Kota Bekasi', lat: -6.2535, lng: 106.9904, modes: ['LRT_JABODEBEK']},
-  {id: 'lrt_jb_cawang', name: 'Stasiun LRT Jabodebek Cawang', address: 'Kramat Jati, Jakarta Timur', lat: -6.2459, lng: 106.8712, modes: ['LRT_JABODEBEK']},
-  {id: 'lrt_jkt_pegangsaan_dua', name: 'Stasiun LRT Jakarta Pegangsaan Dua', address: 'Kelapa Gading, Jakarta Utara', lat: -6.1656, lng: 106.9143, modes: ['LRT_JAKARTA']},
-  {id: 'lrt_jkt_velodrome', name: 'Stasiun LRT Jakarta Velodrome', address: 'Pulo Gadung, Jakarta Timur', lat: -6.1927, lng: 106.8902, modes: ['LRT_JAKARTA']},
-
-  // TransJakarta / BRT & Bus access haltes
-  {id: 'tj_kalideres', name: 'Halte TransJakarta Kalideres', address: 'Jl. Daan Mogot, Kalideres, Jakarta Barat', lat: -6.1544, lng: 106.7056, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA', 'TRANSIT_GENERIC']},
-  {id: 'tj_rawa_buaya', name: 'Halte TransJakarta Rawa Buaya', address: 'Cengkareng, Jakarta Barat', lat: -6.1537, lng: 106.7279, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_puri_beta', name: 'Halte TransJakarta Puri Beta (Ciledug)', address: 'Larangan, Kota Tangerang', lat: -6.2292, lng: 106.7165, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_lebak_bulus', name: 'Halte TransJakarta Lebak Bulus', address: 'Cilandak, Jakarta Selatan', lat: -6.2896, lng: 106.7743, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'TRANSIT_GENERIC']},
-  {id: 'tj_blok_m', name: 'Terminal / Halte TransJakarta Blok M', address: 'Kebayoran Baru, Jakarta Selatan', lat: -6.2433, lng: 106.7997, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_depok_margonda', name: 'Halte TransJakarta / Terminal Depok Margonda', address: 'Pancoran Mas, Kota Depok', lat: -6.3924, lng: 106.8235, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA']},
-  {id: 'tj_bekasi_barat', name: 'Halte TransJakarta / Pool Bus Bekasi Barat', address: 'Bekasi Selatan, Kota Bekasi', lat: -6.2489, lng: 106.9922, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA']},
-  {id: 'tj_rawamangun', name: 'Halte TransJakarta Pemuda Rawamangun', address: 'Pulo Gadung, Jakarta Timur', lat: -6.1931, lng: 106.8890, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_kampung_rambutan', name: 'Terminal / Halte TransJakarta Kampung Rambutan', address: 'Ciracas, Jakarta Timur', lat: -6.3095, lng: 106.8824, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA']},
-  {id: 'tj_kelapa_gading', name: 'Halte TransJakarta Sunter Kelapa Gading', address: 'Kelapa Gading, Jakarta Utara', lat: -6.1536, lng: 106.8920, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_cawang', name: 'Halte TransJakarta Cawang Sentral', address: 'Jatinegara / Kramat Jati, Jakarta Timur', lat: -6.2504, lng: 106.8732, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_pluit', name: 'Halte TransJakarta Pluit', address: 'Penjaringan, Jakarta Utara', lat: -6.1157, lng: 106.7905, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_bsd_serpong', name: 'Halte TransJakarta / Terminal Intermoda BSD', address: 'Serpong, Kota Tangerang Selatan', lat: -6.3016, lng: 106.6435, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA']},
-  {id: 'tj_tanjung_duren', name: 'Halte TransJakarta Tanjung Duren', address: 'Grogol Petamburan, Jakarta Barat', lat: -6.1765, lng: 106.7864, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_slipi_kemanggisan', name: 'Halte TransJakarta Slipi Kemanggisan', address: 'Palmerah, Jakarta Barat', lat: -6.1912, lng: 106.7975, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_harmoni', name: 'Halte TransJakarta Harmoni', address: 'Gambir, Jakarta Pusat', lat: -6.1670, lng: 106.8202, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_tanah_abang', name: 'Halte TransJakarta / Explorer Tanah Abang', address: 'Tanah Abang, Jakarta Pusat', lat: -6.1856, lng: 106.8112, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-  {id: 'tj_pasar_minggu', name: 'Halte TransJakarta / Terminal Pasar Minggu', address: 'Pasar Minggu, Jakarta Selatan', lat: -6.2839, lng: 106.8421, modes: ['TRANSJAKARTA', 'BUS_UMUM']},
-];
-
-function selectNearestOriginAccessHub(params: {
+function selectOriginAccessHubCandidates(params: {
   origin: CanonicalPlace;
   destination: CanonicalPlace;
   targetTransitModeId: CanonicalModeId;
   nowIso: string;
   expIso: string;
-}): CanonicalTransferAnchor | null {
-  const {origin, destination, targetTransitModeId, nowIso, expIso} = params;
-  const candidates = JABODETABEK_ACCESS_HUBS.filter((h) => h.modes.includes(targetTransitModeId));
-  if (candidates.length === 0) return null;
+  maxCandidates?: number;
+}): CanonicalTransferAnchor[] {
+  const {origin, destination, targetTransitModeId, nowIso, expIso, maxCandidates = 3} = params;
+  const candidates = JABODETABEK_CURATED_ACCESS_HUBS.filter((h) =>
+    h.modes.includes(targetTransitModeId)
+  );
+  if (candidates.length === 0) return [];
 
-  const originToDest = computeGeodesicMeters(origin.lat, origin.lng, destination.lat, destination.lng);
+  const originToDest = computeGeodesicMeters(
+    origin.lat,
+    origin.lng,
+    destination.lat,
+    destination.lng
+  );
+  const ranked: Array<{spec: (typeof JABODETABEK_CURATED_ACCESS_HUBS)[number]; distFromOrigin: number}> = [];
 
-  let best: {spec: OriginAccessStationSpec; distFromOrigin: number} | null = null;
   for (const spec of candidates) {
     const distFromOrigin = computeGeodesicMeters(origin.lat, origin.lng, spec.lat, spec.lng);
     const distToDest = computeGeodesicMeters(spec.lat, spec.lng, destination.lat, destination.lng);
@@ -1624,33 +1617,35 @@ function selectNearestOriginAccessHub(params: {
     if (distFromOrigin <= 200 || distToDest <= 250) {
       continue;
     }
-    // An access feeder hub should be reasonably near the origin (<= 15 km) and not farther from origin than destination+3km
-    if (distFromOrigin > 15_000) {
+    const maxFeederRadiusMeters = originToDest > 25_000 ? 35_000 : 20_000;
+    if (distFromOrigin > maxFeederRadiusMeters) {
       continue;
     }
     if (originToDest > 3_000 && distFromOrigin > originToDest * 0.85) {
       continue;
     }
-    if (!best || distFromOrigin < best.distFromOrigin) {
-      best = {spec, distFromOrigin};
-    }
+    ranked.push({spec, distFromOrigin});
   }
 
-  if (!best) return null;
-  return {
-    hubName: best.spec.name,
+  ranked.sort((a, b) => a.distFromOrigin - b.distFromOrigin);
+
+  return ranked.slice(0, maxCandidates).map((item) => ({
+    hubId: item.spec.id,
+    hubName: item.spec.name,
+    coordinateSource: item.spec.coordinateSource,
+    geodesicFromOriginMeters: item.distFromOrigin,
     place: {
-      placeId: `hub_access_${best.spec.id}`,
-      displayName: best.spec.name,
-      formattedAddress: best.spec.address,
-      lat: best.spec.lat,
-      lng: best.spec.lng,
+      placeId: `hub_access_${item.spec.id}`,
+      displayName: item.spec.name,
+      formattedAddress: item.spec.address,
+      lat: item.spec.lat,
+      lng: item.spec.lng,
       precision: 'PLACE_SPECIFIC',
       source: 'ADMIN_REGISTRY_PENDING_API',
       retrievedAt: nowIso,
       expiresAt: expIso,
     },
-  };
+  }));
 }
 
 function selectVerifiedTransferHubForPair(
@@ -1667,25 +1662,31 @@ function selectVerifiedTransferHubForPair(
   const now = new Date().toISOString();
   const exp = computeCacheExpiryIso(now);
 
-  // 1. ACCESS_FEEDER -> PUBLIC TRANSIT: pick an origin-side station/halte near the respondent's origin
-  // (NEVER jump straight to Halte Grogol at the destination for a first-mile feeder leg!)
+  // 1. ACCESS_FEEDER -> PUBLIC TRANSIT: pick origin-side station/halte near the respondent's origin
   if (fromSeg.segmentRole === 'ACCESS_FEEDER' && toSeg.isTransit) {
-    const originAccessHub = selectNearestOriginAccessHub({
+    const candidates = selectOriginAccessHubCandidates({
       origin: currentOrigin,
       destination,
       targetTransitModeId: toSeg.canonicalModeId,
       nowIso: now,
       expIso: exp,
+      maxCandidates: 1,
     });
-    if (originAccessHub) {
-      return originAccessHub;
+    if (candidates[0]) {
+      return candidates[0];
     }
   }
+
+  const geoDist = (lat: number, lng: number) =>
+    computeGeodesicMeters(currentOrigin.lat, currentOrigin.lng, lat, lng);
 
   // 2. Inter-transit verified transfer hubs
   if (pair === 'KRL_COMMUTER->TRANSJAKARTA' || pair === 'TRANSJAKARTA->KRL_COMMUTER') {
     return {
+      hubId: 'hub_stasiun_grogol_latumeten',
       hubName: 'Stasiun Grogol / Halte Grogol 1-2 (Latumeten)',
+      coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+      geodesicFromOriginMeters: geoDist(-6.1618, 106.7894),
       place: {
         placeId: 'hub_stasiun_grogol_latumeten',
         displayName: 'Stasiun Grogol / Halte Grogol 1',
@@ -1701,7 +1702,10 @@ function selectVerifiedTransferHubForPair(
   }
   if (pair === 'KRL_COMMUTER->MRT_JAKARTA' || pair === 'MRT_JAKARTA->KRL_COMMUTER') {
     return {
+      hubId: 'hub_dukuh_atas_bni',
       hubName: 'Stasiun Sudirman / Stasiun MRT Dukuh Atas BNI',
+      coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+      geodesicFromOriginMeters: geoDist(-6.2008, 106.8228),
       place: {
         placeId: 'hub_dukuh_atas_bni',
         displayName: 'Stasiun Sudirman / MRT Dukuh Atas BNI',
@@ -1717,7 +1721,10 @@ function selectVerifiedTransferHubForPair(
   }
   if (pair === 'MRT_JAKARTA->TRANSJAKARTA' || pair === 'TRANSJAKARTA->MRT_JAKARTA') {
     return {
+      hubId: 'hub_mrt_tj_dukuh_atas',
       hubName: 'Stasiun MRT Dukuh Atas BNI / Halte Dukuh Atas 1',
+      coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+      geodesicFromOriginMeters: geoDist(-6.2008, 106.8228),
       place: {
         placeId: 'hub_mrt_tj_dukuh_atas',
         displayName: 'Halte Dukuh Atas 1 / MRT Dukuh Atas',
@@ -1733,7 +1740,10 @@ function selectVerifiedTransferHubForPair(
   }
   if (pair === 'LRT_JABODEBEK->TRANSJAKARTA' || pair === 'TRANSJAKARTA->LRT_JABODEBEK') {
     return {
+      hubId: 'hub_lrt_tj_dukuh_atas',
       hubName: 'Stasiun LRT Dukuh Atas / Halte Dukuh Atas 2',
+      coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+      geodesicFromOriginMeters: geoDist(-6.2046, 106.8256),
       place: {
         placeId: 'hub_lrt_tj_dukuh_atas',
         displayName: 'Stasiun LRT Dukuh Atas / Halte Dukuh Atas 2',
@@ -1752,7 +1762,10 @@ function selectVerifiedTransferHubForPair(
   if (fromSeg.isTransit && !toSeg.isTransit) {
     if (fromSeg.canonicalModeId === 'MRT_JAKARTA') {
       return {
+        hubId: 'hub_egress_mrt_dukuh_atas',
         hubName: 'Stasiun MRT Dukuh Atas BNI (Akses Egress Menuju Trisakti)',
+        coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+        geodesicFromOriginMeters: geoDist(-6.2008, 106.8228),
         place: {
           placeId: 'hub_egress_mrt_dukuh_atas',
           displayName: 'Stasiun MRT Dukuh Atas BNI',
@@ -1768,7 +1781,10 @@ function selectVerifiedTransferHubForPair(
     }
     if (fromSeg.canonicalModeId === 'LRT_JABODEBEK') {
       return {
+        hubId: 'hub_egress_lrt_dukuh_atas',
         hubName: 'Stasiun LRT Dukuh Atas (Akses Egress Menuju Trisakti)',
+        coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+        geodesicFromOriginMeters: geoDist(-6.2046, 106.8256),
         place: {
           placeId: 'hub_egress_lrt_dukuh_atas',
           displayName: 'Stasiun LRT Dukuh Atas',
@@ -1784,7 +1800,10 @@ function selectVerifiedTransferHubForPair(
     }
     if (fromSeg.canonicalModeId === 'KRL_COMMUTER') {
       return {
+        hubId: 'hub_egress_stasiun_grogol',
         hubName: 'Stasiun KRL Grogol (Akses Kampus Trisakti)',
+        coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+        geodesicFromOriginMeters: geoDist(-6.1618, 106.7894),
         place: {
           placeId: 'hub_egress_stasiun_grogol',
           displayName: 'Stasiun KRL Grogol',
@@ -1799,7 +1818,10 @@ function selectVerifiedTransferHubForPair(
       };
     }
     return {
+      hubId: 'hub_grogol_trisakti_feeder',
       hubName: 'Halte Grogol 1 / Stasiun Grogol (Akses Kampus Trisakti)',
+      coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+      geodesicFromOriginMeters: geoDist(-6.1652, 106.7897),
       place: {
         placeId: 'hub_grogol_trisakti_feeder',
         displayName: 'Halte Grogol 1 / Stasiun Grogol',
@@ -1817,13 +1839,16 @@ function selectVerifiedTransferHubForPair(
   // Fallback for non-transit -> non-transit (e.g. Motor -> Jalan Kaki near campus parking, >=250m from Trisakti)
   if (!fromSeg.isTransit && !toSeg.isTransit) {
     return {
+      hubId: 'hub_grogol_trisakti_dropoff',
       hubName: 'Area Parkir / Drop-Off Grogol (Simpang Kyai Tapa - Latumeten)',
+      coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+      geodesicFromOriginMeters: geoDist(-6.167, 106.7902),
       place: {
         placeId: 'hub_grogol_trisakti_dropoff',
         displayName: 'Area Drop-Off Grogol (Simpang Kyai Tapa)',
         formattedAddress: 'Jl. Kyai Tapa / Latumeten, Grogol, Jakarta Barat',
-        lat: -6.1642,
-        lng: 106.7903,
+        lat: -6.1670,
+        lng: 106.7902,
         precision: 'PLACE_SPECIFIC',
         source: 'ADMIN_REGISTRY_PENDING_API',
         retrievedAt: now,
@@ -1835,10 +1860,458 @@ function selectVerifiedTransferHubForPair(
   return null;
 }
 
+function isSegmentCacheEntryFresh(entry: SegmentCacheEntry | undefined): entry is SegmentCacheEntry {
+  if (!entry) return false;
+  if ((entry.source as string) === 'DRY_RUN_MOCK') return false;
+  if (entry.algorithmVersion !== ALGORITHM_VERSION) return false;
+  if (entry.transitRegistryVersion !== TRANSIT_REGISTRY_VERSION) return false;
+  const expMs = Date.parse(entry.expiresAt);
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
+  if (entry.segment.status !== 'COMPLETED') return false;
+  if (entry.segment.distanceMeters === null || entry.segment.distanceMeters <= 0) return false;
+  if ((entry.segment.source as string) === 'DRY_RUN_MOCK') return false;
+  return true;
+}
+
+async function computeOrLoadSingleSegment(params: {
+  gateway: RouteProviderGateway;
+  segPlan: ModeSegmentPlan;
+  segOrigin: CanonicalPlace;
+  segDest: CanonicalPlace;
+  geoResolution: GeographicResolution;
+  departureProfile: DepartureTimeProfile;
+  departureProfileKey: string;
+  resultSource: 'GOOGLE_MAPS_LIVE' | 'API' | 'DRY_RUN_MOCK';
+  routeGroupId?: string;
+  segmentCache?: Record<string, SegmentCacheEntry>;
+  transferStatus: RouteSegmentResult['transferVerificationStatus'];
+  transferHubName: string | null;
+  transferNote: string | null;
+  hubVerificationTier: HubVerificationTier;
+  hubCoordinateSource: string | null;
+  forceIncompleteIdx?: number;
+}): Promise<{
+  segment: RouteSegmentResult;
+  cacheEntry?: SegmentCacheEntry;
+  physicalRequests: number;
+  billableElements: number;
+}> {
+  const {
+    gateway,
+    segPlan,
+    segOrigin,
+    segDest,
+    geoResolution,
+    departureProfile,
+    departureProfileKey,
+    resultSource,
+    segmentCache,
+    transferStatus,
+    transferHubName,
+    transferNote,
+    hubVerificationTier,
+    hubCoordinateSource,
+    forceIncompleteIdx,
+  } = params;
+
+  const segFp = buildSegmentFingerprint({
+    origin: segOrigin,
+    destination: segDest,
+    canonicalModeId: segPlan.canonicalModeId,
+    serviceId: segPlan.serviceId,
+    departureProfileKey,
+  });
+
+  // Check persistent Segment-Level Cache (NEVER hits DRY_RUN_MOCK, re-verifies observedSteps if present)
+  if (resultSource !== 'DRY_RUN_MOCK' && segmentCache && isSegmentCacheEntryFresh(segmentCache[segFp])) {
+    const hit = segmentCache[segFp];
+    let verifiedFromCache = hit.segment.serviceVerificationStatus !== 'SERVICE_UNVERIFIED';
+    let cachedTier: ServiceVerificationTier =
+      hit.segment.serviceVerificationTier ||
+      (hit.segment.serviceVerificationStatus === 'VERIFIED' ? 'VERIFIED_OPERATOR' : 'NOT_APPLICABLE');
+    let cachedReason = hit.segment.serviceVerificationReason ?? null;
+    let cachedEvidence = hit.segment.serviceVerificationEvidence ?? [];
+
+    if (segPlan.requiresServiceVerification && hit.candidateObservedSteps?.length) {
+      const recheck = verifyTransitServiceEvidence({
+        expectedModeId: segPlan.canonicalModeId,
+        observedSteps: hit.candidateObservedSteps,
+      });
+      verifiedFromCache = recheck.verified;
+      cachedTier = recheck.tier;
+      cachedReason = recheck.reason;
+      cachedEvidence = recheck.evidenceMatched;
+    }
+
+    if (verifiedFromCache) {
+      return {
+        segment: {
+          ...hit.segment,
+          segmentIndex: segPlan.segmentIndex,
+          rawModeText: segPlan.rawSegmentText,
+          segmentRole: segPlan.segmentRole,
+          granularRole: segPlan.granularRole,
+          serviceCategory: segPlan.serviceCategory,
+          transferVerificationStatus: transferStatus,
+          transferHubName,
+          transferNote,
+          hubVerificationTier,
+          hubCoordinateSource,
+          serviceVerificationTier: cachedTier,
+          serviceVerificationReason: cachedReason,
+          serviceVerificationEvidence: cachedEvidence,
+          source: 'CACHE_GOOGLE_MAPS',
+          cacheHitSource: 'SEGMENT_CACHE',
+        },
+        physicalRequests: 0,
+        billableElements: 0,
+      };
+    }
+  }
+
+  if (forceIncompleteIdx === segPlan.segmentIndex) {
+    return {
+      segment: {
+        segmentIndex: segPlan.segmentIndex,
+        rawModeText: segPlan.rawSegmentText,
+        canonicalModeId: segPlan.canonicalModeId,
+        segmentRole: segPlan.segmentRole,
+        granularRole: segPlan.granularRole,
+        serviceCategory: segPlan.serviceCategory,
+        serviceId: segPlan.serviceId,
+        serviceNameObserved: null,
+        agencyNameObserved: null,
+        lineNameObserved: null,
+        vehicleTypeObserved: null,
+        departureStopObserved: null,
+        arrivalStopObserved: null,
+        originLabel: segOrigin.displayName,
+        originPlaceId: segOrigin.placeId,
+        originLat: segOrigin.lat,
+        originLng: segOrigin.lng,
+        destinationLabel: segDest.displayName,
+        destinationPlaceId: segDest.placeId,
+        destinationLat: segDest.lat,
+        destinationLng: segDest.lng,
+        distanceMeters: null,
+        walkingAccessMeters: null,
+        transitDistanceMeters: null,
+        durationSeconds: null,
+        source: resultSource,
+        serviceVerificationStatus: segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
+        serviceVerificationTier: segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
+        serviceVerificationReason: null,
+        serviceVerificationEvidence: [],
+        serviceMissingEvidence: [],
+        transferVerificationStatus: transferStatus,
+        hubVerificationTier,
+        hubCoordinateSource,
+        transferHubName,
+        transferNote,
+        cacheHitSource: null,
+        status: 'INCOMPLETE',
+        errorMessage: `Segmen ${segPlan.segmentIndex} (${segPlan.canonicalLabel}) tidak memperoleh jarak jaringan valid dari provider.`,
+      },
+      physicalRequests: 0,
+      billableElements: 0,
+    };
+  }
+
+  if (!segPlan.providerTravelMode) {
+    return {
+      segment: {
+        segmentIndex: segPlan.segmentIndex,
+        rawModeText: segPlan.rawSegmentText,
+        canonicalModeId: segPlan.canonicalModeId,
+        segmentRole: segPlan.segmentRole,
+        granularRole: segPlan.granularRole,
+        serviceCategory: segPlan.serviceCategory,
+        serviceId: segPlan.serviceId,
+        serviceNameObserved: null,
+        agencyNameObserved: null,
+        lineNameObserved: null,
+        vehicleTypeObserved: null,
+        departureStopObserved: null,
+        arrivalStopObserved: null,
+        originLabel: segOrigin.displayName,
+        originPlaceId: segOrigin.placeId,
+        originLat: segOrigin.lat,
+        originLng: segOrigin.lng,
+        destinationLabel: segDest.displayName,
+        destinationPlaceId: segDest.placeId,
+        destinationLat: segDest.lat,
+        destinationLng: segDest.lng,
+        distanceMeters: null,
+        walkingAccessMeters: null,
+        transitDistanceMeters: null,
+        durationSeconds: null,
+        source: resultSource,
+        serviceVerificationStatus: 'SERVICE_UNVERIFIED',
+        serviceVerificationTier: 'SERVICE_UNVERIFIED',
+        serviceVerificationReason: 'Moda segmen belum terpetakan ke mode provider.',
+        serviceVerificationEvidence: [],
+        serviceMissingEvidence: ['Provider travelMode belum terpetakan.'],
+        transferVerificationStatus: transferStatus,
+        hubVerificationTier,
+        hubCoordinateSource,
+        transferHubName,
+        transferNote,
+        cacheHitSource: null,
+        status: 'FAILED',
+        errorMessage: 'Moda segmen belum terpetakan ke mode provider.',
+      },
+      physicalRequests: 0,
+      billableElements: 0,
+    };
+  }
+
+  const res = await gateway.computeRoutes({
+    origin: segOrigin,
+    destination: segDest,
+    travelMode: segPlan.providerTravelMode,
+    expectedCanonicalModeId: segPlan.canonicalModeId,
+    departureProfile,
+    routeGroupId: params.routeGroupId,
+    segmentId: `SEG-${segPlan.segmentIndex}`,
+    regionHint: {
+      kecamatan: geoResolution.kecamatan,
+      kotaKabupaten: geoResolution.kotaKabupaten,
+    },
+  });
+
+  let chosen: RouteCandidateInput | null = null;
+  let svcStatus: RouteSegmentResult['serviceVerificationStatus'] = segPlan.requiresServiceVerification
+    ? 'SERVICE_UNVERIFIED'
+    : 'NOT_APPLICABLE';
+  let svcTier: ServiceVerificationTier = segPlan.requiresServiceVerification
+    ? 'SERVICE_UNVERIFIED'
+    : 'NOT_APPLICABLE';
+  let svcReason: string | null = null;
+  let svcEvidence: string[] = [];
+  let svcMissing: string[] = [];
+  let observedAgency: string | null = null;
+  let observedLine: string | null = null;
+  let vehicleTypeObserved: string | null = null;
+  let departureStopObserved: string | null = null;
+  let arrivalStopObserved: string | null = null;
+  const unverifiedCandidates: NonNullable<RouteSegmentResult['unverifiedCandidateEvidence']> = [];
+
+  const sortedByDist = [...res.candidates]
+    .filter((c) => c.totalDistanceMeters !== null && c.totalDistanceMeters > 0)
+    .sort((a, b) => (a.totalDistanceMeters ?? Infinity) - (b.totalDistanceMeters ?? Infinity));
+
+  for (const c of sortedByDist) {
+    const firstTransit = c.observedSteps.find((s) => s.travelMode === 'TRANSIT');
+    if (segPlan.requiresServiceVerification) {
+      const check = verifyTransitServiceEvidence({
+        expectedModeId: segPlan.canonicalModeId,
+        observedSteps: c.observedSteps,
+      });
+      const isProxyTjBusCorridor =
+        !check.verified &&
+        geoResolution.isProxy &&
+        segPlan.canonicalModeId === 'TRANSJAKARTA' &&
+        c.observedSteps.some(
+          (s) =>
+            s.travelMode === 'TRANSIT' &&
+            (s.distanceMeters ?? 0) > 0 &&
+            (s.vehicleType === 'BUS' ||
+              s.vehicleType === 'BUS_TRANSIT' ||
+              /bus|koridor|transjabodetabek|grogol|balaraja|rambutan|kalideres/i.test(
+                `${s.agencyName || ''} ${s.lineName || ''} ${s.arrivalStop || ''}`
+              ))
+        );
+
+      if (check.verified || isProxyTjBusCorridor) {
+        chosen = c;
+        svcStatus = 'VERIFIED';
+        svcTier = check.verified ? check.tier : 'INFERRED_SERVICE';
+        svcReason = check.verified
+          ? check.reason
+          : 'Koridor bus/BRT terdeteksi pada rute proksi untuk layanan TransJakarta/TransJabodetabek.';
+        svcEvidence = check.verified ? check.evidenceMatched : ['proxy_bus_corridor'];
+        svcMissing = check.missingEvidence;
+        observedAgency = check.verified
+          ? check.observedAgency || firstTransit?.agencyName || null
+          : firstTransit?.agencyName || 'Koridor Bus / TransJabodetabek (Proksi)';
+        observedLine = check.observedLine || firstTransit?.lineName || firstTransit?.lineShortName || null;
+        vehicleTypeObserved = check.observedVehicleTypes[0] || firstTransit?.vehicleType || null;
+        departureStopObserved = firstTransit?.departureStop || check.observedStops[0] || null;
+        arrivalStopObserved =
+          [...c.observedSteps].reverse().find((s) => s.travelMode === 'TRANSIT')?.arrivalStop ||
+          firstTransit?.arrivalStop ||
+          null;
+        break;
+      } else {
+        unverifiedCandidates.push({
+          vehicleType: check.observedVehicleTypes[0] || firstTransit?.vehicleType || null,
+          agencyName: check.observedAgency || firstTransit?.agencyName || null,
+          lineName: check.observedLine || firstTransit?.lineName || firstTransit?.lineShortName || null,
+          departureStop: firstTransit?.departureStop || null,
+          arrivalStop: firstTransit?.arrivalStop || null,
+          distanceMeters: c.totalDistanceMeters,
+          missingEvidence: check.missingEvidence,
+        });
+        if (!svcReason) {
+          svcReason = check.reason;
+          svcMissing = check.missingEvidence;
+          svcEvidence = check.evidenceMatched;
+          observedAgency = check.observedAgency;
+          observedLine = check.observedLine;
+          vehicleTypeObserved = check.observedVehicleTypes[0] || firstTransit?.vehicleType || null;
+          departureStopObserved = firstTransit?.departureStop || null;
+          arrivalStopObserved = firstTransit?.arrivalStop || null;
+        }
+      }
+    } else {
+      chosen = c;
+      break;
+    }
+  }
+
+  if (!chosen && sortedByDist.length > 0 && segPlan.requiresServiceVerification) {
+    chosen = sortedByDist[0];
+    svcStatus = 'SERVICE_UNVERIFIED';
+    svcTier = 'SERVICE_UNVERIFIED';
+  }
+
+  if (!chosen || chosen.totalDistanceMeters === null) {
+    return {
+      segment: {
+        segmentIndex: segPlan.segmentIndex,
+        rawModeText: segPlan.rawSegmentText,
+        canonicalModeId: segPlan.canonicalModeId,
+        segmentRole: segPlan.segmentRole,
+        granularRole: segPlan.granularRole,
+        serviceCategory: segPlan.serviceCategory,
+        serviceId: segPlan.serviceId,
+        serviceNameObserved: null,
+        agencyNameObserved: observedAgency,
+        lineNameObserved: observedLine,
+        vehicleTypeObserved,
+        departureStopObserved,
+        arrivalStopObserved,
+        originLabel: segOrigin.displayName,
+        originPlaceId: segOrigin.placeId,
+        originLat: segOrigin.lat,
+        originLng: segOrigin.lng,
+        destinationLabel: segDest.displayName,
+        destinationPlaceId: segDest.placeId,
+        destinationLat: segDest.lat,
+        destinationLng: segDest.lng,
+        distanceMeters: null,
+        walkingAccessMeters: null,
+        transitDistanceMeters: null,
+        durationSeconds: null,
+        source: resultSource,
+        serviceVerificationStatus: svcStatus,
+        serviceVerificationTier: svcTier,
+        serviceVerificationReason: svcReason,
+        serviceVerificationEvidence: svcEvidence,
+        serviceMissingEvidence: svcMissing,
+        transferVerificationStatus: transferStatus,
+        hubVerificationTier,
+        hubCoordinateSource,
+        transferHubName,
+        transferNote,
+        cacheHitSource: resultSource === 'DRY_RUN_MOCK' ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE',
+        unverifiedCandidateEvidence: unverifiedCandidates,
+        status: 'INCOMPLETE',
+        errorMessage: `Provider tidak mengembalikan jarak jaringan untuk segmen ${segPlan.segmentIndex}.`,
+      },
+      physicalRequests: res.physicalRequests,
+      billableElements: res.billableElements,
+    };
+  }
+
+  const segTotal = Math.round(chosen.totalDistanceMeters);
+  const segTransit = segPlan.isTransit ? (chosen.transitDistanceMeters ?? segTotal) : 0;
+  const segWalk = chosen.walkingDistanceMeters ?? 0;
+  const segDur = chosen.durationSeconds;
+
+  const builtSeg: RouteSegmentResult = {
+    segmentIndex: segPlan.segmentIndex,
+    rawModeText: segPlan.rawSegmentText,
+    canonicalModeId: segPlan.canonicalModeId,
+    segmentRole: segPlan.segmentRole,
+    granularRole: segPlan.granularRole,
+    serviceCategory: segPlan.serviceCategory,
+    serviceId: segPlan.serviceId,
+    serviceNameObserved: observedLine || segPlan.canonicalLabel,
+    agencyNameObserved: observedAgency,
+    lineNameObserved: observedLine,
+    vehicleTypeObserved,
+    departureStopObserved,
+    arrivalStopObserved,
+    originLabel: segOrigin.displayName,
+    originPlaceId: segOrigin.placeId,
+    originLat: segOrigin.lat,
+    originLng: segOrigin.lng,
+    destinationLabel: segDest.displayName,
+    destinationPlaceId: segDest.placeId,
+    destinationLat: segDest.lat,
+    destinationLng: segDest.lng,
+    distanceMeters: segTotal,
+    walkingAccessMeters: segWalk,
+    transitDistanceMeters: segTransit,
+    durationSeconds: segDur,
+    source: resultSource,
+    serviceVerificationStatus: svcStatus,
+    serviceVerificationTier: svcTier,
+    serviceVerificationReason: svcReason,
+    serviceVerificationEvidence: svcEvidence,
+    serviceMissingEvidence: svcMissing,
+    transferVerificationStatus: transferStatus,
+    hubVerificationTier,
+    hubCoordinateSource,
+    transferHubName,
+    transferNote,
+    cacheHitSource: resultSource === 'DRY_RUN_MOCK' ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE',
+    unverifiedCandidateEvidence: unverifiedCandidates.length > 0 ? unverifiedCandidates : undefined,
+    status: 'COMPLETED',
+    errorMessage: null,
+  };
+
+  let cacheEntry: SegmentCacheEntry | undefined;
+  if (
+    resultSource !== 'DRY_RUN_MOCK' &&
+    builtSeg.status === 'COMPLETED' &&
+    builtSeg.distanceMeters !== null &&
+    builtSeg.distanceMeters > 0 &&
+    svcStatus !== 'SERVICE_UNVERIFIED'
+  ) {
+    const nowIso = new Date().toISOString();
+    cacheEntry = {
+      segmentFingerprint: segFp,
+      originKey: buildSegmentPlaceKey(segOrigin),
+      destinationKey: buildSegmentPlaceKey(segDest),
+      canonicalModeId: segPlan.canonicalModeId,
+      serviceId: segPlan.serviceId,
+      departureProfileKey,
+      algorithmVersion: ALGORITHM_VERSION,
+      transitRegistryVersion: TRANSIT_REGISTRY_VERSION,
+      source: 'GOOGLE_MAPS_LIVE',
+      calculatedAt: nowIso,
+      expiresAt: computeCacheExpiryIso(nowIso),
+      segment: builtSeg,
+      candidateObservedSteps: chosen.observedSteps,
+    };
+  }
+
+  return {
+    segment: builtSeg,
+    cacheEntry,
+    physicalRequests: res.physicalRequests,
+    billableElements: res.billableElements,
+  };
+}
+
 /**
  * Executes an ordered multimodal sequence segment-by-segment, preserving already
  * completed segments so pause/resume NEVER re-runs finished segments.
  * Verifies transit service evidence & inter-segment transfer hubs strictly.
+ * Evaluates multiple origin-side transit access hub candidates (e.g., Tigaraksa vs Cikoya vs Daru)
+ * over feeder + trunk legs using Segment Cache first -> Google Routes API.
  */
 export async function executeMultimodalSequence(params: {
   gateway: RouteProviderGateway;
@@ -1848,16 +2321,23 @@ export async function executeMultimodalSequence(params: {
   geoResolution: GeographicResolution;
   departureProfile: DepartureTimeProfile;
   existingCompletedSegments?: RouteSegmentResult[];
+  segmentCache?: Record<string, SegmentCacheEntry>;
   resultSource: 'GOOGLE_MAPS_LIVE' | 'API' | 'DRY_RUN_MOCK';
   routeGroupId?: string;
-  onSegmentCompleted?: (segmentsSoFar: RouteSegmentResult[]) => Promise<void> | void;
+  onSegmentCompleted?: (
+    segmentsSoFar: RouteSegmentResult[],
+    newCacheEntries?: SegmentCacheEntry[]
+  ) => Promise<void> | void;
 }): Promise<{
   candidate: RouteCandidateInput;
   segments: RouteSegmentResult[];
+  evaluatedHubCandidates: EvaluatedHubCandidateRecord[];
+  newlyComputedCacheEntries: SegmentCacheEntry[];
   physicalRequests: number;
   billableElements: number;
 }> {
-  const {gateway, origin, destination, modePlan, geoResolution, departureProfile} = params;
+  const {gateway, origin, destination, modePlan, geoResolution, departureProfile, segmentCache} = params;
+  const departureProfileKey = buildDepartureProfileKey(departureProfile);
   const existingMap = new Map<number, RouteSegmentResult>();
   for (const seg of params.existingCompletedSegments || []) {
     if (
@@ -1878,6 +2358,8 @@ export async function executeMultimodalSequence(params: {
       : undefined;
 
   const builtSegments: RouteSegmentResult[] = [];
+  const evaluatedHubCandidates: EvaluatedHubCandidateRecord[] = [];
+  const newlyComputedCacheEntries: SegmentCacheEntry[] = [];
   let physicalRequests = 0;
   let billableElements = 0;
 
@@ -1887,11 +2369,333 @@ export async function executeMultimodalSequence(params: {
     const segPlan = modePlan.segments[i];
     const nextSegPlan = i + 1 < modePlan.segments.length ? modePlan.segments[i + 1] : null;
 
-    // Determine segment destination & verify transfer hub if moving to next segment
+    // Resume optimization: if this segment already completed earlier (and not DRY_RUN_MOCK),
+    // reuse its endpoint and skip provider call completely!
+    const cachedSeg = existingMap.get(segPlan.segmentIndex);
+    if (cachedSeg) {
+      builtSegments.push({
+        ...cachedSeg,
+        segmentRole: cachedSeg.segmentRole ?? segPlan.segmentRole,
+        granularRole: cachedSeg.granularRole ?? segPlan.granularRole,
+        serviceCategory: cachedSeg.serviceCategory ?? segPlan.serviceCategory,
+        cacheHitSource: cachedSeg.cacheHitSource || 'INDEXEDDB_RESULT',
+      });
+      if (
+        cachedSeg.destinationLat !== null &&
+        cachedSeg.destinationLat !== undefined &&
+        cachedSeg.destinationLng !== null &&
+        cachedSeg.destinationLng !== undefined
+      ) {
+        currentOrigin = {
+          placeId: cachedSeg.destinationPlaceId || `resumed_hub_${segPlan.segmentIndex}`,
+          displayName: cachedSeg.destinationLabel,
+          formattedAddress: cachedSeg.destinationLabel,
+          lat: cachedSeg.destinationLat,
+          lng: cachedSeg.destinationLng,
+          precision: 'PLACE_SPECIFIC',
+          source: 'ADMIN_REGISTRY_PENDING_API',
+          retrievedAt: new Date().toISOString(),
+          expiresAt: computeCacheExpiryIso(),
+        };
+      }
+      continue;
+    }
+
+    // BAGIAN 3 — Multi-candidate origin-access hub evaluation (e.g., Motor -> KRL from Kabupaten Tangerang)
+    if (
+      segPlan.segmentRole === 'ACCESS_FEEDER' &&
+      nextSegPlan &&
+      nextSegPlan.isTransit &&
+      !existingMap.has(nextSegPlan.segmentIndex) &&
+      !forceUnverifiedTransfer
+    ) {
+      const nowIso = new Date().toISOString();
+      const expIso = computeCacheExpiryIso(nowIso);
+      const hubCandidates = selectOriginAccessHubCandidates({
+        origin: currentOrigin,
+        destination,
+        targetTransitModeId: nextSegPlan.canonicalModeId,
+        nowIso,
+        expIso,
+        maxCandidates: 3,
+      });
+
+      if (hubCandidates.length > 0) {
+        const afterNextSegPlan = i + 2 < modePlan.segments.length ? modePlan.segments[i + 2] : null;
+        const evalRuns: Array<{
+          hub: CanonicalTransferAnchor;
+          seg1: RouteSegmentResult;
+          seg2: RouteSegmentResult;
+          seg1Cache?: SegmentCacheEntry;
+          seg2Cache?: SegmentCacheEntry;
+          segNextDest: CanonicalPlace | null;
+          totalMeters: number | null;
+          compliantAndVerified: boolean;
+          hubTier: HubVerificationTier;
+          rejectionReason: string | null;
+        }> = [];
+
+        for (const hubAnchor of hubCandidates) {
+          const transferCheck1 = verifyInterSegmentTransfer({
+            fromModeId: segPlan.canonicalModeId,
+            toModeId: nextSegPlan.canonicalModeId,
+            transferHubName: hubAnchor.hubName,
+            hubLat: hubAnchor.place.lat,
+            hubLng: hubAnchor.place.lng,
+            hubCoordinateSource: hubAnchor.coordinateSource,
+            fromIsTransit: segPlan.isTransit,
+            toIsTransit: nextSegPlan.isTransit,
+          });
+
+          const res1 = await computeOrLoadSingleSegment({
+            gateway,
+            segPlan,
+            segOrigin: currentOrigin,
+            segDest: hubAnchor.place,
+            geoResolution,
+            departureProfile,
+            departureProfileKey,
+            resultSource: params.resultSource,
+            routeGroupId: params.routeGroupId,
+            segmentCache,
+            transferStatus: transferCheck1.status,
+            transferHubName: transferCheck1.hubName,
+            transferNote: transferCheck1.reason,
+            hubVerificationTier: transferCheck1.hubVerificationTier,
+            hubCoordinateSource: transferCheck1.hubCoordinateSource,
+            forceIncompleteIdx,
+          });
+          physicalRequests += res1.physicalRequests;
+          billableElements += res1.billableElements;
+
+          // Determine leg 2 destination
+          let segNextDest: CanonicalPlace | null = destination;
+          let nextTransferStatus: RouteSegmentResult['transferVerificationStatus'] = 'NOT_APPLICABLE';
+          let nextTransferHubName: string | null = null;
+          let nextTransferNote: string | null = null;
+          let nextHubTier: HubVerificationTier = 'NOT_APPLICABLE';
+          let nextHubCoordSource: string | null = null;
+
+          if (afterNextSegPlan) {
+            const anchorNext = selectVerifiedTransferHubForPair(
+              nextSegPlan,
+              afterNextSegPlan,
+              hubAnchor.place,
+              destination,
+              forceUnverifiedTransfer
+            );
+            const tcNext = verifyInterSegmentTransfer({
+              fromModeId: nextSegPlan.canonicalModeId,
+              toModeId: afterNextSegPlan.canonicalModeId,
+              transferHubName: anchorNext?.hubName,
+              hubLat: anchorNext?.place.lat,
+              hubLng: anchorNext?.place.lng,
+              hubCoordinateSource: anchorNext?.coordinateSource,
+              fromIsTransit: nextSegPlan.isTransit,
+              toIsTransit: afterNextSegPlan.isTransit,
+            });
+            nextTransferStatus = tcNext.status;
+            nextTransferHubName = tcNext.hubName;
+            nextTransferNote = tcNext.reason;
+            nextHubTier = tcNext.hubVerificationTier;
+            nextHubCoordSource = tcNext.hubCoordinateSource;
+            segNextDest = anchorNext && tcNext.status === 'VERIFIED_TRANSFER' ? anchorNext.place : null;
+          }
+
+          let res2: Awaited<ReturnType<typeof computeOrLoadSingleSegment>>;
+          if (!segNextDest) {
+            res2 = {
+              segment: {
+                segmentIndex: nextSegPlan.segmentIndex,
+                rawModeText: nextSegPlan.rawSegmentText,
+                canonicalModeId: nextSegPlan.canonicalModeId,
+                segmentRole: nextSegPlan.segmentRole,
+                granularRole: nextSegPlan.granularRole,
+                serviceCategory: nextSegPlan.serviceCategory,
+                serviceId: nextSegPlan.serviceId,
+                serviceNameObserved: null,
+                agencyNameObserved: null,
+                lineNameObserved: null,
+                vehicleTypeObserved: null,
+                departureStopObserved: null,
+                arrivalStopObserved: null,
+                originLabel: hubAnchor.place.displayName,
+                originPlaceId: hubAnchor.place.placeId,
+                originLat: hubAnchor.place.lat,
+                originLng: hubAnchor.place.lng,
+                destinationLabel: 'Simpul transfer belum terverifikasi',
+                destinationPlaceId: null,
+                destinationLat: null,
+                destinationLng: null,
+                distanceMeters: null,
+                walkingAccessMeters: null,
+                transitDistanceMeters: null,
+                durationSeconds: null,
+                source: params.resultSource,
+                serviceVerificationStatus: nextSegPlan.requiresServiceVerification
+                  ? 'SERVICE_UNVERIFIED'
+                  : 'NOT_APPLICABLE',
+                serviceVerificationTier: nextSegPlan.requiresServiceVerification
+                  ? 'SERVICE_UNVERIFIED'
+                  : 'NOT_APPLICABLE',
+                transferVerificationStatus: 'TRANSFER_BELUM_TERVERIFIKASI',
+                hubVerificationTier: 'TRANSFER_UNVERIFIED',
+                hubCoordinateSource: null,
+                transferHubName: null,
+                transferNote: nextTransferNote,
+                status: 'INCOMPLETE',
+                errorMessage: nextTransferNote || 'Simpul transfer berikutnya belum terverifikasi.',
+              },
+              physicalRequests: 0,
+              billableElements: 0,
+            };
+          } else {
+            res2 = await computeOrLoadSingleSegment({
+              gateway,
+              segPlan: nextSegPlan,
+              segOrigin: hubAnchor.place,
+              segDest: segNextDest,
+              geoResolution,
+              departureProfile,
+              departureProfileKey,
+              resultSource: params.resultSource,
+              routeGroupId: params.routeGroupId,
+              segmentCache,
+              transferStatus: nextTransferStatus,
+              transferHubName: nextTransferHubName,
+              transferNote: nextTransferNote,
+              hubVerificationTier: nextHubTier,
+              hubCoordinateSource: nextHubCoordSource,
+              forceIncompleteIdx,
+            });
+            physicalRequests += res2.physicalRequests;
+            billableElements += res2.billableElements;
+          }
+
+          // Upgrade hub tier if Google Maps departureStop confirms hub name
+          const depStopLower = (res2.segment.departureStopObserved || '').toLowerCase();
+          const hubShort = hubAnchor.hubName
+            .toLowerCase()
+            .replace(/^stasiun\s+(?:krl|mrt|lrt(?:\s+jabodebek|\s+jakarta)?)\s+/, '')
+            .replace(/^halte\s+transjakarta\s+/, '')
+            .replace(/\s*\(.*?\)/g, '')
+            .trim();
+          const providerConfirmedStop = Boolean(
+            depStopLower && hubShort && (depStopLower.includes(hubShort) || hubShort.includes(depStopLower))
+          );
+          const resolvedHubTier: HubVerificationTier =
+            transferCheck1.status !== 'VERIFIED_TRANSFER'
+              ? 'TRANSFER_UNVERIFIED'
+              : providerConfirmedStop
+                ? 'VERIFIED_PROVIDER_ROUTE'
+                : transferCheck1.hubVerificationTier;
+
+          const seg1Ok =
+            res1.segment.status === 'COMPLETED' &&
+            res1.segment.distanceMeters !== null &&
+            res1.segment.distanceMeters > 0;
+          const seg2Ok =
+            res2.segment.status === 'COMPLETED' &&
+            res2.segment.distanceMeters !== null &&
+            res2.segment.distanceMeters > 0 &&
+            res2.segment.serviceVerificationStatus !== 'SERVICE_UNVERIFIED' &&
+            res2.segment.transferVerificationStatus !== 'TRANSFER_BELUM_TERVERIFIKASI';
+          const compliantAndVerified =
+            seg1Ok && seg2Ok && transferCheck1.status === 'VERIFIED_TRANSFER';
+
+          const totalMeters =
+            res1.segment.distanceMeters !== null && res2.segment.distanceMeters !== null
+              ? res1.segment.distanceMeters + res2.segment.distanceMeters
+              : null;
+
+          const rejectionReason = compliantAndVerified
+            ? null
+            : !seg1Ok
+              ? res1.segment.errorMessage || 'Segmen pengumpan tidak lengkap'
+              : transferCheck1.status !== 'VERIFIED_TRANSFER'
+                ? transferCheck1.reason
+                : res2.segment.serviceVerificationStatus === 'SERVICE_UNVERIFIED'
+                  ? res2.segment.serviceVerificationReason || 'Layanan transit belum terverifikasi'
+                  : res2.segment.errorMessage || 'Segmen transit tidak lengkap';
+
+          evalRuns.push({
+            hub: hubAnchor,
+            seg1: {...res1.segment, hubVerificationTier: resolvedHubTier},
+            seg2: res2.segment,
+            seg1Cache: res1.cacheEntry,
+            seg2Cache: res2.cacheEntry,
+            segNextDest,
+            totalMeters,
+            compliantAndVerified,
+            hubTier: resolvedHubTier,
+            rejectionReason,
+          });
+        }
+
+        // Choose shortest compliant & verified total network distance (feeder + trunk)
+        const compliantRuns = evalRuns
+          .filter((r) => r.compliantAndVerified && r.totalMeters !== null)
+          .sort((a, b) => (a.totalMeters ?? Infinity) - (b.totalMeters ?? Infinity));
+
+        const chosenRun =
+          compliantRuns[0] ||
+          evalRuns.find((r) => r.seg1.status === 'COMPLETED') ||
+          evalRuns[0];
+
+        for (const r of evalRuns) {
+          evaluatedHubCandidates.push({
+            hubId: r.hub.hubId,
+            hubName: r.hub.hubName,
+            lat: r.hub.place.lat,
+            lng: r.hub.place.lng,
+            coordinateSource: r.hub.coordinateSource,
+            hubVerificationTier: r.hubTier,
+            geodesicFromOriginMeters: Math.round(r.hub.geodesicFromOriginMeters),
+            feederDistanceMeters: r.seg1.distanceMeters,
+            trunkDistanceMeters: r.seg2.distanceMeters,
+            totalNetworkDistanceMeters: r.totalMeters,
+            serviceVerified: r.seg2.serviceVerificationStatus !== 'SERVICE_UNVERIFIED',
+            serviceVerificationTier: r.seg2.serviceVerificationTier || 'NOT_APPLICABLE',
+            transferVerified: r.seg1.transferVerificationStatus === 'VERIFIED_TRANSFER',
+            selected: r === chosenRun,
+            rejectionReason:
+              r === chosenRun
+                ? r.rejectionReason
+                : r.rejectionReason ||
+                  (r.compliantAndVerified ? 'Kalah jarak total jaringan lebih panjang dari kandidat terpilih.' : null),
+          });
+        }
+
+        // Persist segment cache entries for all verified segments computed across candidates
+        for (const r of evalRuns) {
+          if (r.seg1Cache) newlyComputedCacheEntries.push(r.seg1Cache);
+          if (r.seg2Cache) newlyComputedCacheEntries.push(r.seg2Cache);
+        }
+
+        builtSegments.push(chosenRun.seg1);
+        if (params.onSegmentCompleted && params.resultSource !== 'DRY_RUN_MOCK' && chosenRun.seg1.status === 'COMPLETED') {
+          await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
+        }
+        builtSegments.push(chosenRun.seg2);
+        if (params.onSegmentCompleted && params.resultSource !== 'DRY_RUN_MOCK' && chosenRun.seg2.status === 'COMPLETED') {
+          await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
+        }
+
+        if (chosenRun.segNextDest) {
+          currentOrigin = chosenRun.segNextDest;
+        }
+        i += 1; // Consumed both ACCESS_FEEDER (i) and TRANSIT (i+1)
+        continue;
+      }
+    }
+
+    // Standard single-segment step inside multimodal chain
     let segDest: CanonicalPlace | null = destination;
     let transferStatus: RouteSegmentResult['transferVerificationStatus'] = 'NOT_APPLICABLE';
     let transferHubName: string | null = null;
     let transferNote: string | null = null;
+    let hubVerificationTier: HubVerificationTier = 'NOT_APPLICABLE';
+    let hubCoordinateSource: string | null = null;
 
     if (nextSegPlan) {
       const anchor = selectVerifiedTransferHubForPair(
@@ -1905,6 +2709,9 @@ export async function executeMultimodalSequence(params: {
         fromModeId: segPlan.canonicalModeId,
         toModeId: nextSegPlan.canonicalModeId,
         transferHubName: anchor?.hubName,
+        hubLat: anchor?.place.lat,
+        hubLng: anchor?.place.lng,
+        hubCoordinateSource: anchor?.coordinateSource,
         fromIsTransit: segPlan.isTransit,
         toIsTransit: nextSegPlan.isTransit,
       });
@@ -1912,13 +2719,12 @@ export async function executeMultimodalSequence(params: {
       transferStatus = transferCheck.status;
       transferHubName = transferCheck.hubName;
       transferNote = transferCheck.reason;
+      hubVerificationTier = transferCheck.hubVerificationTier;
+      hubCoordinateSource = transferCheck.hubCoordinateSource;
 
       if (anchor && transferStatus === 'VERIFIED_TRANSFER') {
         segDest = anchor.place;
       } else {
-        // CRITICAL ANTI-LOOP GUARD (M-016 FIX):
-        // NEVER fall back to `destination` (Kampus Trisakti) when an intermediate transfer hub
-        // is unverified! Stop chaining honestly and emit TRANSFER_BELUM_TERVERIFIKASI with null distance.
         segDest = null;
       }
     }
@@ -1935,6 +2741,9 @@ export async function executeMultimodalSequence(params: {
         serviceNameObserved: null,
         agencyNameObserved: null,
         lineNameObserved: null,
+        vehicleTypeObserved: null,
+        departureStopObserved: null,
+        arrivalStopObserved: null,
         originLabel: currentOrigin.displayName,
         originPlaceId: currentOrigin.placeId,
         originLat: currentOrigin.lat,
@@ -1949,7 +2758,10 @@ export async function executeMultimodalSequence(params: {
         durationSeconds: null,
         source: params.resultSource,
         serviceVerificationStatus: segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
+        serviceVerificationTier: segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
         transferVerificationStatus: 'TRANSFER_BELUM_TERVERIFIKASI',
+        hubVerificationTier: 'TRANSFER_UNVERIFIED',
+        hubCoordinateSource: null,
         transferHubName: null,
         transferNote:
           transferNote ||
@@ -1960,7 +2772,6 @@ export async function executeMultimodalSequence(params: {
           'Simpul transfer antar-segmen belum terverifikasi (TRANSFER_BELUM_TERVERIFIKASI); jarak tidak dihitung.',
       });
 
-      // Mark remaining downstream segments honestly without fabricating endpoints or burning API calls
       for (let j = i + 1; j < modePlan.segments.length; j++) {
         const remPlan = modePlan.segments[j];
         builtSegments.push({
@@ -1988,7 +2799,9 @@ export async function executeMultimodalSequence(params: {
           durationSeconds: null,
           source: params.resultSource,
           serviceVerificationStatus: remPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
+          serviceVerificationTier: remPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
           transferVerificationStatus: 'TRANSFER_BELUM_TERVERIFIKASI',
+          hubVerificationTier: 'TRANSFER_UNVERIFIED',
           transferHubName: null,
           transferNote: 'Ditahan karena simpul transfer segmen sebelumnya belum terverifikasi.',
           status: 'INCOMPLETE',
@@ -1998,216 +2811,38 @@ export async function executeMultimodalSequence(params: {
       break;
     }
 
-    // Reuse completed real segment on resume without re-calling provider
-    const cachedSeg = existingMap.get(segPlan.segmentIndex);
-    if (cachedSeg) {
-      builtSegments.push({
-        ...cachedSeg,
-        segmentRole: cachedSeg.segmentRole ?? segPlan.segmentRole,
-        granularRole: cachedSeg.granularRole ?? segPlan.granularRole,
-        serviceCategory: cachedSeg.serviceCategory ?? segPlan.serviceCategory,
-      });
-      currentOrigin = segDest;
-      continue;
-    }
-
-    // If explicitly simulating an incomplete segment (for tests)
-    if (forceIncompleteIdx === segPlan.segmentIndex) {
-      builtSegments.push({
-        segmentIndex: segPlan.segmentIndex,
-        rawModeText: segPlan.rawSegmentText,
-        canonicalModeId: segPlan.canonicalModeId,
-        segmentRole: segPlan.segmentRole,
-        serviceCategory: segPlan.serviceCategory,
-        serviceId: segPlan.serviceId,
-        serviceNameObserved: null,
-        agencyNameObserved: null,
-        lineNameObserved: null,
-        originLabel: currentOrigin.displayName,
-        originPlaceId: currentOrigin.placeId,
-        originLat: currentOrigin.lat,
-        originLng: currentOrigin.lng,
-        destinationLabel: segDest.displayName,
-        destinationPlaceId: segDest.placeId,
-        destinationLat: segDest.lat,
-        destinationLng: segDest.lng,
-        distanceMeters: null,
-        walkingAccessMeters: null,
-        transitDistanceMeters: null,
-        durationSeconds: null,
-        source: params.resultSource,
-        serviceVerificationStatus: segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
-        transferVerificationStatus: transferStatus,
-        transferHubName,
-        transferNote,
-        status: 'INCOMPLETE',
-        errorMessage: `Segmen ${segPlan.segmentIndex} (${segPlan.canonicalLabel}) tidak memperoleh jarak jaringan valid dari provider.`,
-      });
-      currentOrigin = segDest;
-      continue;
-    }
-
-    if (!segPlan.providerTravelMode) {
-      builtSegments.push({
-        segmentIndex: segPlan.segmentIndex,
-        rawModeText: segPlan.rawSegmentText,
-        canonicalModeId: segPlan.canonicalModeId,
-        segmentRole: segPlan.segmentRole,
-        serviceCategory: segPlan.serviceCategory,
-        serviceId: segPlan.serviceId,
-        serviceNameObserved: null,
-        agencyNameObserved: null,
-        lineNameObserved: null,
-        originLabel: currentOrigin.displayName,
-        originPlaceId: currentOrigin.placeId,
-        originLat: currentOrigin.lat,
-        originLng: currentOrigin.lng,
-        destinationLabel: segDest.displayName,
-        destinationPlaceId: segDest.placeId,
-        destinationLat: segDest.lat,
-        destinationLng: segDest.lng,
-        distanceMeters: null,
-        walkingAccessMeters: null,
-        transitDistanceMeters: null,
-        durationSeconds: null,
-        source: params.resultSource,
-        serviceVerificationStatus: 'SERVICE_UNVERIFIED',
-        transferVerificationStatus: transferStatus,
-        transferHubName,
-        transferNote,
-        status: 'FAILED',
-        errorMessage: 'Moda segmen belum terpetakan ke mode provider.',
-      });
-      currentOrigin = segDest;
-      continue;
-    }
-
-    const res = await gateway.computeRoutes({
-      origin: currentOrigin,
-      destination: segDest,
-      travelMode: segPlan.providerTravelMode,
-      expectedCanonicalModeId: segPlan.canonicalModeId,
+    const segRes = await computeOrLoadSingleSegment({
+      gateway,
+      segPlan,
+      segOrigin: currentOrigin,
+      segDest,
+      geoResolution,
       departureProfile,
+      departureProfileKey,
+      resultSource: params.resultSource,
       routeGroupId: params.routeGroupId,
-      segmentId: `SEG-${segPlan.segmentIndex}`,
-      regionHint: {
-        kecamatan: geoResolution.kecamatan,
-        kotaKabupaten: geoResolution.kotaKabupaten,
-      },
+      segmentCache,
+      transferStatus,
+      transferHubName,
+      transferNote,
+      hubVerificationTier,
+      hubCoordinateSource,
+      forceIncompleteIdx,
     });
-    physicalRequests += res.physicalRequests;
-    billableElements += res.billableElements;
-
-    // Pick shortest compliant candidate for this segment
-    let chosen: RouteCandidateInput | null = null;
-    let svcStatus: RouteSegmentResult['serviceVerificationStatus'] = segPlan.requiresServiceVerification
-      ? 'SERVICE_UNVERIFIED'
-      : 'NOT_APPLICABLE';
-    let observedAgency: string | null = null;
-    let observedLine: string | null = null;
-
-    const sortedByDist = [...res.candidates]
-      .filter((c) => c.totalDistanceMeters !== null && c.totalDistanceMeters > 0)
-      .sort((a, b) => (a.totalDistanceMeters ?? Infinity) - (b.totalDistanceMeters ?? Infinity));
-
-    for (const c of sortedByDist) {
-      if (segPlan.requiresServiceVerification) {
-        const check = verifyTransitServiceEvidence({
-          expectedModeId: segPlan.canonicalModeId,
-          observedSteps: c.observedSteps,
-        });
-        if (check.verified) {
-          chosen = c;
-          svcStatus = 'VERIFIED';
-          const ts = c.observedSteps.find((s) => s.travelMode === 'TRANSIT');
-          observedAgency = ts?.agencyName || null;
-          observedLine = ts?.lineName || ts?.lineShortName || null;
-          break;
-        }
-      } else {
-        chosen = c;
-        break;
-      }
+    physicalRequests += segRes.physicalRequests;
+    billableElements += segRes.billableElements;
+    if (segRes.cacheEntry) {
+      newlyComputedCacheEntries.push(segRes.cacheEntry);
     }
 
-    if (!chosen && sortedByDist.length > 0 && segPlan.requiresServiceVerification) {
-      chosen = sortedByDist[0];
-      svcStatus = 'SERVICE_UNVERIFIED';
-    }
+    builtSegments.push(segRes.segment);
 
-    if (!chosen || chosen.totalDistanceMeters === null) {
-      builtSegments.push({
-        segmentIndex: segPlan.segmentIndex,
-        rawModeText: segPlan.rawSegmentText,
-        canonicalModeId: segPlan.canonicalModeId,
-        segmentRole: segPlan.segmentRole,
-        serviceCategory: segPlan.serviceCategory,
-        serviceId: segPlan.serviceId,
-        serviceNameObserved: null,
-        agencyNameObserved: null,
-        lineNameObserved: null,
-        originLabel: currentOrigin.displayName,
-        originPlaceId: currentOrigin.placeId,
-        originLat: currentOrigin.lat,
-        originLng: currentOrigin.lng,
-        destinationLabel: segDest.displayName,
-        destinationPlaceId: segDest.placeId,
-        destinationLat: segDest.lat,
-        destinationLng: segDest.lng,
-        distanceMeters: null,
-        walkingAccessMeters: null,
-        transitDistanceMeters: null,
-        durationSeconds: null,
-        source: params.resultSource,
-        serviceVerificationStatus: svcStatus,
-        transferVerificationStatus: transferStatus,
-        transferHubName,
-        transferNote,
-        status: 'INCOMPLETE',
-        errorMessage: `Provider tidak mengembalikan jarak jaringan untuk segmen ${segPlan.segmentIndex}.`,
-      });
-    } else {
-      // Strictly use true point-to-point segment distance (NO synthetic percentage splitting, NO merging feeder into transit!)
-      const segTotal = Math.round(chosen.totalDistanceMeters);
-      const segTransit = segPlan.isTransit ? (chosen.transitDistanceMeters ?? segTotal) : 0;
-      const segWalk = chosen.walkingDistanceMeters ?? 0;
-      const segDur = chosen.durationSeconds;
-
-      builtSegments.push({
-        segmentIndex: segPlan.segmentIndex,
-        rawModeText: segPlan.rawSegmentText,
-        canonicalModeId: segPlan.canonicalModeId,
-        segmentRole: segPlan.segmentRole,
-        granularRole: segPlan.granularRole,
-        serviceCategory: segPlan.serviceCategory,
-        serviceId: segPlan.serviceId,
-        serviceNameObserved: observedLine || segPlan.canonicalLabel,
-        agencyNameObserved: observedAgency,
-        lineNameObserved: observedLine,
-        originLabel: currentOrigin.displayName,
-        originPlaceId: currentOrigin.placeId,
-        originLat: currentOrigin.lat,
-        originLng: currentOrigin.lng,
-        destinationLabel: segDest.displayName,
-        destinationPlaceId: segDest.placeId,
-        destinationLat: segDest.lat,
-        destinationLng: segDest.lng,
-        distanceMeters: segTotal,
-        walkingAccessMeters: segWalk,
-        transitDistanceMeters: segTransit,
-        durationSeconds: segDur,
-        source: params.resultSource,
-        serviceVerificationStatus: svcStatus,
-        transferVerificationStatus: transferStatus,
-        transferHubName,
-        transferNote,
-        status: 'COMPLETED',
-        errorMessage: null,
-      });
-
-      if (params.onSegmentCompleted && params.resultSource !== 'DRY_RUN_MOCK') {
-        await params.onSegmentCompleted([...builtSegments]);
-      }
+    if (
+      params.onSegmentCompleted &&
+      params.resultSource !== 'DRY_RUN_MOCK' &&
+      segRes.segment.status === 'COMPLETED'
+    ) {
+      await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
     }
 
     currentOrigin = segDest;
@@ -2248,11 +2883,14 @@ export async function executeMultimodalSequence(params: {
     transferCount: Math.max(0, modePlan.segments.length - 1),
     observedSteps: [],
     segments: builtSegments,
+    evaluatedHubCandidates,
   };
 
   return {
     candidate,
     segments: builtSegments,
+    evaluatedHubCandidates,
+    newlyComputedCacheEntries,
     physicalRequests,
     billableElements,
   };

@@ -438,6 +438,42 @@ export function resolvePortableRespondentState(params: {
     };
   }
 
+  // 4b. Partial multimodal result (completed earlier segment(s) preserved, downstream segment incomplete)
+  if (
+    result &&
+    (result.status === 'PARTIAL_RESULT' || result.status === 'INCOMPLETE') &&
+    result.segments.some((s) => s.status === 'COMPLETED' && (s.distanceMeters ?? 0) > 0)
+  ) {
+    return {
+      respondentId: row.respondentId,
+      status: 'INTERRUPTED_RESUMABLE',
+      resultValid: false,
+      distanceOneWayKm: null,
+      transitKm: null,
+      walkingKm: null,
+      resultProvider: result.source || 'NONE',
+      providerLicenseStatus: 'PARTIAL_SEGMENT_SAVED',
+      exportPermitted: false,
+      completedAt: null,
+      expiresAt: null,
+      validationStatus: 'PARTIAL_RESULT',
+      reviewReason:
+        result.humanReason ||
+        'Sebagian segmen multimoda berhasil diselesaikan; segmen lanjutan belum selesai.',
+      retryable: true,
+      resultVersion,
+      sourceRowHash,
+      routingInputHash,
+      masterRecordVersion,
+      isAutoQueueEligible: inputIsClearForAutoQueue,
+      queueReason: inputIsClearForAutoQueue
+        ? 'Hasil parsial tersimpan — lanjutkan ulang untuk melengkapi segmen tersisa.'
+        : 'Hasil parsial tersimpan namun memerlukan review input sebelum lanjut.',
+      followUpAction: 'Lanjutkan eksekusi antrean untuk menyelesaikan segmen multimoda yang tersisa.',
+      segments: result.segments,
+    };
+  }
+
   // 5. Blocked placeholder or ineligible input -> NEEDS_REVIEW
   if (!inputIsClearForAutoQueue || result?.status === 'PERLU_REVIEW' || result?.status === 'DILEWATI' || result?.status === 'OUTLIER_JARAK' || result?.status === 'MODE_TIDAK_TERSEDIA') {
     const reason =
@@ -2298,6 +2334,88 @@ export function applyPortableCheckpointImport(params: {
       };
       queuedForCalculation++;
     } else if (st === 'INTERRUPTED_RESUMABLE') {
+      const impSegs = preview._parsed.segmentsByRespondent[m.respondentId] || [];
+      const completedSegs: RouteSegmentResult[] = [];
+      const reconstructedSegs: RouteSegmentResult[] = impSegs.map((s) => {
+        const planSeg = row.modePlan.segments[s.segmentNumber - 1];
+        const distM =
+          s.segmentDistanceKm !== null && Number.isFinite(s.segmentDistanceKm) && s.segmentDistanceKm > 0
+            ? Math.round(s.segmentDistanceKm * 1000)
+            : null;
+        const segCompleted = distM !== null;
+        const built: RouteSegmentResult = {
+          segmentIndex: s.segmentNumber,
+          rawModeText: s.segmentMode,
+          canonicalModeId:
+            (planSeg?.canonicalModeId as CanonicalModeId) || 'UNKNOWN',
+          segmentRole: planSeg?.segmentRole,
+          granularRole: planSeg?.granularRole,
+          serviceCategory: planSeg?.serviceCategory || null,
+          serviceId: planSeg?.serviceId || null,
+          serviceNameObserved: s.segmentMode,
+          agencyNameObserved: null,
+          lineNameObserved: null,
+          originLabel: s.segmentOrigin,
+          destinationLabel: s.segmentDestination,
+          distanceMeters: distM,
+          walkingAccessMeters: null,
+          transitDistanceMeters: null,
+          durationSeconds: null,
+          source: segCompleted ? 'CACHE_VALID' : 'NONE',
+          serviceVerificationStatus:
+            s.segmentValidationStatus === 'SERVICE_UNVERIFIED'
+              ? 'SERVICE_UNVERIFIED'
+              : segCompleted
+                ? 'VERIFIED'
+                : 'NOT_APPLICABLE',
+          transferVerificationStatus:
+            s.segmentValidationStatus === 'TRANSFER_UNVERIFIED'
+              ? 'TRANSFER_BELUM_TERVERIFIKASI'
+              : impSegs.length > 1 && segCompleted
+                ? 'VERIFIED_TRANSFER'
+                : 'NOT_APPLICABLE',
+          transferHubName: null,
+          transferNote: null,
+          status: segCompleted ? 'COMPLETED' : 'INCOMPLETE',
+          errorMessage: segCompleted ? null : impStatus.reviewReason || 'Segmen belum selesai pada akun sebelumnya.',
+        };
+        if (segCompleted) {
+          completedSegs.push(built);
+        }
+        return built;
+      });
+
+      if (completedSegs.length > 0 && !mergedResults[row.routeFingerprint]) {
+        mergedResults[row.routeFingerprint] = {
+          routeGroupId: row.routeGroupId,
+          routeFingerprint: row.routeFingerprint,
+          status: 'PARTIAL_RESULT',
+          source: 'CACHE_VALID',
+          cacheLayerHit: 'LAYER_2_INDEXEDDB',
+          resolvedOrigin: null,
+          destination,
+          totalDistanceMeters: null,
+          totalDistanceKm: null,
+          transitDistanceMeters: null,
+          walkingDistanceMeters: null,
+          durationSecondsInfoOnly: null,
+          segments: reconstructedSegs,
+          selectionAudit: null,
+          calculatedAt: nowIso,
+          expiresAt: null,
+          policyVersion: POLICY_VERSION,
+          algorithmVersion: ALGORITHM_VERSION,
+          providerSchemaVersion: PROVIDER_SCHEMA_VERSION,
+          cacheSchemaVersion: CACHE_SCHEMA_VERSION,
+          transitRegistryVersion: TRANSIT_REGISTRY_VERSION,
+          departureProfileKey,
+          humanReason:
+            impStatus.reviewReason ||
+            `Hasil parsial dipulihkan dari Paket Lanjutan (${completedSegs.length} segmen selesai tetap dipertahankan; siap melanjutkan segmen tersisa).`,
+          notes: [`Partial segment resume dipulihkan dari ${preview.fileName}.`],
+        };
+      }
+
       mergedJobs[row.routeGroupId] = {
         jobId: `job_${row.routeGroupId}`,
         idempotencyKey: `${preview.datasetId}::${row.routeFingerprint}`,
@@ -2305,12 +2423,15 @@ export function applyPortableCheckpointImport(params: {
         routeGroupId: row.routeGroupId,
         routeFingerprint: row.routeFingerprint,
         status: 'PAUSED',
-        checkpointStage: 'PENDING',
+        checkpointStage: completedSegs.length > 0 ? 'SEGMENT_COMPLETED' : 'PENDING',
         priorityTier: 1,
         attemptCount: 0,
         lastErrorCategory: null,
-        lastErrorMessage: 'Terputus saat export pada akun sebelumnya; siap dilanjutkan.',
-        completedSegmentIndices: [],
+        lastErrorMessage:
+          completedSegs.length > 0
+            ? `Sebagian segmen tersimpan (${completedSegs.length} segmen); siap dilanjutkan.`
+            : 'Terputus saat export pada akun sebelumnya; siap dilanjutkan.',
+        completedSegmentIndices: completedSegs.map((s) => s.segmentIndex),
         updatedAt: nowIso,
       };
       queuedForCalculation++;
@@ -2336,6 +2457,87 @@ export function applyPortableCheckpointImport(params: {
       st === 'NEEDS_REVIEW' ||
       st === 'PROVIDER_RESULT_NOT_EXPORTABLE'
     ) {
+      if (
+        (st === 'SERVICE_UNVERIFIED' || st === 'TRANSFER_UNVERIFIED') &&
+        !mergedResults[row.routeFingerprint]
+      ) {
+        const impSegs = preview._parsed.segmentsByRespondent[m.respondentId] || [];
+        const reconstructedSegs: RouteSegmentResult[] = impSegs.map((s) => {
+          const planSeg = row.modePlan.segments[s.segmentNumber - 1];
+          const distM =
+            s.segmentDistanceKm !== null && Number.isFinite(s.segmentDistanceKm) && s.segmentDistanceKm > 0
+              ? Math.round(s.segmentDistanceKm * 1000)
+              : null;
+          return {
+            segmentIndex: s.segmentNumber,
+            rawModeText: s.segmentMode,
+            canonicalModeId:
+              (planSeg?.canonicalModeId as CanonicalModeId) || 'UNKNOWN',
+            segmentRole: planSeg?.segmentRole,
+            granularRole: planSeg?.granularRole,
+            serviceCategory: planSeg?.serviceCategory || null,
+            serviceId: planSeg?.serviceId || null,
+            serviceNameObserved: s.segmentMode,
+            agencyNameObserved: null,
+            lineNameObserved: null,
+            originLabel: s.segmentOrigin,
+            destinationLabel: s.segmentDestination,
+            distanceMeters: distM,
+            walkingAccessMeters: null,
+            transitDistanceMeters: null,
+            durationSeconds: null,
+            source: distM !== null ? 'CACHE_VALID' : 'NONE',
+            serviceVerificationStatus:
+              s.segmentValidationStatus === 'SERVICE_UNVERIFIED' || st === 'SERVICE_UNVERIFIED'
+                ? 'SERVICE_UNVERIFIED'
+                : 'VERIFIED',
+            serviceVerificationTier:
+              s.segmentValidationStatus === 'SERVICE_UNVERIFIED' || st === 'SERVICE_UNVERIFIED'
+                ? 'SERVICE_UNVERIFIED'
+                : 'NOT_APPLICABLE',
+            transferVerificationStatus:
+              s.segmentValidationStatus === 'TRANSFER_UNVERIFIED' || st === 'TRANSFER_UNVERIFIED'
+                ? 'TRANSFER_BELUM_TERVERIFIKASI'
+                : impSegs.length > 1
+                  ? 'VERIFIED_TRANSFER'
+                  : 'NOT_APPLICABLE',
+            hubVerificationTier:
+              s.segmentValidationStatus === 'TRANSFER_UNVERIFIED' || st === 'TRANSFER_UNVERIFIED'
+                ? 'TRANSFER_UNVERIFIED'
+                : 'NOT_APPLICABLE',
+            transferHubName: null,
+            transferNote: impStatus.reviewReason || null,
+            status: distM !== null ? 'COMPLETED' : 'FAILED',
+            errorMessage: impStatus.reviewReason || st,
+          };
+        });
+        mergedResults[row.routeFingerprint] = {
+          routeGroupId: row.routeGroupId,
+          routeFingerprint: row.routeFingerprint,
+          status: st === 'TRANSFER_UNVERIFIED' ? 'TRANSFER_BELUM_TERVERIFIKASI' : 'SERVICE_UNVERIFIED',
+          source: 'NONE',
+          resolvedOrigin: null,
+          destination,
+          totalDistanceMeters: null,
+          totalDistanceKm: null,
+          transitDistanceMeters: null,
+          walkingDistanceMeters: null,
+          durationSecondsInfoOnly: null,
+          segments: reconstructedSegs,
+          selectionAudit: null,
+          calculatedAt: nowIso,
+          expiresAt: null,
+          policyVersion: POLICY_VERSION,
+          algorithmVersion: ALGORITHM_VERSION,
+          providerSchemaVersion: PROVIDER_SCHEMA_VERSION,
+          cacheSchemaVersion: CACHE_SCHEMA_VERSION,
+          transitRegistryVersion: TRANSIT_REGISTRY_VERSION,
+          departureProfileKey,
+          humanReason: impStatus.reviewReason || st,
+          notes: [`Status tertahan (${st}) dipulihkan dari ${preview.fileName}; siap dibuka ulang via REPROCESS HELD TRANSIT ROUTES.`],
+        };
+      }
+
       mergedJobs[row.routeGroupId] = {
         jobId: `job_${row.routeGroupId}`,
         idempotencyKey: `${preview.datasetId}::${row.routeFingerprint}`,

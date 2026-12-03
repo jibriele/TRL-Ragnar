@@ -326,15 +326,20 @@ test('API-04: Max 10 slots enforced, safe failover blocks quota/billing bypass, 
     });
     assert.equal(policyResp.status, 200);
 
-    // STRICT: NEVER rotate on QUOTA_EXCEEDED, BILLING_DISABLED, or RATE_LIMITED
-    const quotaAttempt = await mgr.trySafeFailoverOnError('SLOT_01', 'QUOTA_EXCEEDED');
-    assert.equal(quotaAttempt.switched, false);
+    // STRICT: NEVER rotate on BILLING_DISABLED or INVALID_REQUEST
     const billingAttempt = await mgr.trySafeFailoverOnError('SLOT_01', 'BILLING_DISABLED');
     assert.equal(billingAttempt.switched, false);
-    const rateAttempt = await mgr.trySafeFailoverOnError('SLOT_01', 'RATE_LIMITED');
-    assert.equal(rateAttempt.switched, false);
+    const invalidReqAttempt = await mgr.trySafeFailoverOnError('SLOT_01', 'INVALID_REQUEST');
+    assert.equal(invalidReqAttempt.switched, false);
 
-    // Safe failover on KEY_INVALID skips same-project SLOT_03 (priority 2) and picks cross-project SLOT_02 (priority 3)!
+    // QUOTA_EXCEEDED and RATE_LIMITED ARE allowed to fail over to verified cross-project SLOT_02 (skipping same-project SLOT_03)!
+    assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_01', 'RATE_LIMITED').standbySlot?.slotId, 'SLOT_02');
+    const quotaAttempt = await mgr.trySafeFailoverOnError('SLOT_01', 'QUOTA_EXCEEDED');
+    assert.equal(quotaAttempt.switched, true);
+    assert.equal(quotaAttempt.newSlotId, 'SLOT_02');
+
+    // Re-activate SLOT_01 and verify KEY_INVALID also skips same-project SLOT_03 and picks SLOT_02
+    mgr.activateSlot('SLOT_01', {reason: 'Re-test key invalid failover'});
     const authAttempt = await mgr.trySafeFailoverOnError('SLOT_01', 'KEY_INVALID');
     assert.equal(authAttempt.switched, true);
     assert.equal(authAttempt.newSlotId, 'SLOT_02');

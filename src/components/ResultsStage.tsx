@@ -50,6 +50,7 @@ function statusTextClass(status: OutputCalculationStatus): string {
     case 'MODE_TIDAK_TERSEDIA':
       return 'text-amber-800 font-medium';
     case 'OUTLIER_JARAK':
+    case 'PARTIAL_RESULT':
     case 'INCOMPLETE':
     case 'GAGAL_API':
     case 'GAGAL':
@@ -158,6 +159,7 @@ export function ResultsStage({
         item.status !== 'OUTLIER_JARAK' &&
         item.status !== 'GAGAL_API' &&
         item.status !== 'GAGAL' &&
+        item.status !== 'PARTIAL_RESULT' &&
         item.status !== 'INCOMPLETE' &&
         item.status !== 'BELUM_DIPROSES'
       ) {
@@ -449,7 +451,17 @@ export function ResultsStage({
                       )}
                     </td>
                     <td className={`whitespace-nowrap px-2.5 py-2.5 font-mono text-[11px] ${statusTextClass(item.status)}`}>
-                      <div>{item.status}</div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span>{item.status}</span>
+                        {item.result?.distanceValidation?.hasAnomalyWarning && (
+                          <span
+                            title={item.result.distanceValidation.anomalyWarningReason || 'Rasio detour geodesik tinggi (diagnostik saja)'}
+                            className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[9px] font-bold text-amber-800"
+                          >
+                            WARNING_ANOMALY
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[10px] font-normal text-slate-500">
                         Antrean: {item.queueStatus}
                       </div>

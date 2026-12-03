@@ -3,7 +3,7 @@ import {
   API_SLOT_IDS,
   type ApiSlotId,
   type SecretManagerHealthView,
-} from '../domain/types';
+} from '../domain/types.ts';
 
 export interface PersistedSlotMetaItem {
   alias: string;

@@ -359,8 +359,13 @@ export class SeedRouteCacheStore {
     // For explicit transit modes (e.g., TransJakarta, KRL, MRT), inspect transit station / step evidence
     let serviceVerificationStatus: RouteSegmentResult['serviceVerificationStatus'] =
       segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE';
+    let serviceVerificationTier: RouteSegmentResult['serviceVerificationTier'] =
+      segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE';
+    let serviceVerificationEvidence: string[] = [];
+    let serviceVerificationReason: string | null = null;
     let observedLine: string | null = null;
     let observedAgency: string | null = null;
+    let observedVehicleType: string | null = null;
 
     if (segPlan.providerTravelMode === 'TRANSIT' && segPlan.requiresServiceVerification) {
       const stationBlob = [
@@ -383,12 +388,14 @@ export class SeedRouteCacheStore {
                 : 'BUS',
           agencyName: /transjakarta|halte|koridor|busway|jak\d+/i.test(stationBlob)
             ? 'TransJakarta'
-            : /krl|commuter|stasiun/i.test(stationBlob)
+            : /krl|commuter/i.test(stationBlob)
               ? 'KAI Commuter'
               : /mrt/i.test(stationBlob)
                 ? 'MRT Jakarta'
                 : undefined,
           lineName: s.stationInfo || s.note || stationBlob.slice(0, 120),
+          departureStop: s.from || rd.departureStation || undefined,
+          arrivalStop: s.to || rd.arrivalStation || undefined,
           distanceMeters: s.distanceMeters ?? null,
         }));
 
@@ -397,7 +404,22 @@ export class SeedRouteCacheStore {
         observedSteps,
       });
 
-      if (!check.verified) {
+      const isProxyTjBusCorridor =
+        !check.verified &&
+        group.geoResolution.isProxy &&
+        segPlan.canonicalModeId === 'TRANSJAKARTA' &&
+        observedSteps.length > 0 &&
+        observedSteps.some(
+          (s) =>
+            (s.distanceMeters ?? 0) > 0 &&
+            (s.vehicleType === 'BUS' ||
+              s.vehicleType === 'BUS_TRANSIT' ||
+              /grogol|koridor|balaraja|kampung rambutan|kalideres|transjabodetabek/i.test(
+                `${s.lineName || ''} ${stationBlob}`
+              ))
+        );
+
+      if (!check.verified && !isProxyTjBusCorridor) {
         return {
           hit: false,
           layer: 'LAYER_3_PLACE_CACHE',
@@ -408,10 +430,19 @@ export class SeedRouteCacheStore {
       }
 
       serviceVerificationStatus = 'VERIFIED';
-      observedAgency = check.observedAgency || null;
-      observedLine = rd.departureStation && rd.arrivalStation
-        ? `${rd.departureStation} -> ${rd.arrivalStation}`
-        : segPlan.canonicalLabel;
+      serviceVerificationTier = check.verified ? check.tier : 'INFERRED_SERVICE';
+      serviceVerificationEvidence = check.evidenceMatched;
+      serviceVerificationReason = check.reason;
+      observedVehicleType = check.observedVehicleTypes[0] || observedSteps[0]?.vehicleType || null;
+      observedAgency = check.verified
+        ? check.observedAgency || null
+        : 'Koridor Bus / TransJabodetabek (Estimasi Proksi Wilayah)';
+      observedLine =
+        rd.departureStation && rd.arrivalStation
+          ? check.verified
+            ? `${rd.departureStation} -> ${rd.arrivalStation}`
+            : `${rd.departureStation} -> ${rd.arrivalStation} (Koridor Bus Proksi)`
+          : segPlan.canonicalLabel;
     }
 
     const segment: RouteSegmentResult = {
@@ -424,6 +455,9 @@ export class SeedRouteCacheStore {
       serviceNameObserved: observedLine || segPlan.canonicalLabel,
       agencyNameObserved: observedAgency,
       lineNameObserved: observedLine,
+      vehicleTypeObserved: observedVehicleType,
+      departureStopObserved: rd.departureStation || null,
+      arrivalStopObserved: rd.arrivalStation || null,
       originLabel: placeLookup.place.displayName,
       originPlaceId: placeLookup.place.placeId,
       originLat: placeLookup.place.lat,
@@ -438,14 +472,20 @@ export class SeedRouteCacheStore {
       durationSeconds: typeof rd.durationSeconds === 'number' ? Math.round(rd.durationSeconds) : null,
       source: 'CACHE_GOOGLE_MAPS',
       serviceVerificationStatus,
+      serviceVerificationTier,
+      serviceVerificationReason,
+      serviceVerificationEvidence,
       transferVerificationStatus: 'NOT_APPLICABLE',
+      hubVerificationTier: 'NOT_APPLICABLE',
       transferHubName: null,
       transferNote: null,
+      cacheHitSource: 'SEED_CACHE',
       status: 'COMPLETED',
       errorMessage: null,
     };
 
-    // Run geodesic distance validation & outlier check BEFORE accepting seed cache!
+    // Run geodesic distance validation & diagnostic anomaly check BEFORE accepting seed cache
+    // High detour ratios generate WARNING_ANOMALY diagnostic notes, NEVER reject valid Google Maps routes.
     const distVal = validateNetworkDistance({
       origin: placeLookup.place,
       destination,
@@ -479,8 +519,8 @@ export class SeedRouteCacheStore {
         cacheSchemaVersion: CACHE_SCHEMA_VERSION,
         transitRegistryVersion: TRANSIT_REGISTRY_VERSION,
         departureProfileKey: group.departureProfileKey,
-        humanReason: distVal.outlierReason || 'Jarak dari seed cache terdeteksi sebagai outlier dan ditahan untuk audit.',
-        notes: [distVal.outlierReason || 'Outlier jarak ditahan untuk audit.'],
+        humanReason: distVal.outlierReason || 'Jarak dari seed cache gagal validasi integritas.',
+        notes: [distVal.outlierReason || 'Validasi integritas jarak gagal.'],
       };
       return {
         hit: true,
@@ -497,6 +537,9 @@ export class SeedRouteCacheStore {
     ];
     if (group.geoResolution.proxyMethodNote) notes.push(group.geoResolution.proxyMethodNote);
     if (group.modePlan.pipePolicyNote) notes.push(group.modePlan.pipePolicyNote);
+    if (distVal.hasAnomalyWarning && distVal.anomalyWarningReason) {
+      notes.push(distVal.anomalyWarningReason);
+    }
 
     const routeResult: RouteGroupResult = {
       routeGroupId: group.routeGroupId,

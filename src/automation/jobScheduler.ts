@@ -24,9 +24,12 @@ import {
   type RouteJobRecord,
   type RouteJobStatus,
   type RouteSegmentResult,
+  type SegmentCacheEntry,
+  type ServiceVerificationTier,
   type SlotSwitchAuditRecord,
   type WorkspaceCheckpoint,
 } from '../domain/types';
+import {verifyTransitServiceEvidence} from '../intelligence/transitRegistry';
 import {
   ProviderGatewayError,
   computeCacheExpiryIso,
@@ -36,7 +39,11 @@ import {
   type RouteProviderGateway,
 } from '../provider/googleMapsGateway';
 import {metersToKm2Decimals, validateNetworkDistance} from '../routing/distanceValidation';
-import {buildPlaceQueryFingerprint} from '../routing/routeGrouping';
+import {
+  buildPlaceQueryFingerprint,
+  buildSegmentFingerprint,
+  buildSegmentPlaceKey,
+} from '../routing/routeGrouping';
 import {buildDepartureProfileKey, selectBestRouteCandidate} from '../routing/routePolicy';
 import type {WorkspaceRepository} from '../storage/indexedDbRepository';
 import type {SeedRouteCacheStore} from '../storage/seedCacheService';
@@ -109,8 +116,9 @@ export function initializeJobsForGroups(params: {
   const nextJobs: Record<string, RouteJobRecord> = {};
 
   for (const group of params.routeGroups) {
-    const existing = params.existingJobs[group.routeGroupId];
-    const cached = params.results[group.routeFingerprint];
+    const existing: RouteJobRecord | undefined = params.existingJobs[group.routeGroupId];
+    const cached: RouteGroupResult | undefined = params.results[group.routeFingerprint];
+    const cachedStatus: OutputCalculationStatus | undefined = cached?.status;
     const hasFreshIdbCache = isReusableValidCacheResult(cached);
     const idempotencyKey = `${params.datasetFingerprint}::${group.routeFingerprint}`;
 
@@ -167,12 +175,14 @@ export function initializeJobsForGroups(params: {
     }
 
     // Preserve retryable / paused / failed-final / held-review progress when fingerprint still matches
+    // Unlock jobs previously held solely by the deprecated overly-strict OUTLIER_JARAK rule
     if (
       existing &&
       existing.routeFingerprint === group.routeFingerprint &&
-      (existing.status === 'FAILED_RETRYABLE' ||
+      (existing.status === 'QUEUED' ||
+        existing.status === 'FAILED_RETRYABLE' ||
         existing.status === 'FAILED_FINAL' ||
-        existing.status === 'NEEDS_REVIEW' ||
+        (existing.status === 'NEEDS_REVIEW' && cachedStatus !== 'OUTLIER_JARAK') ||
         existing.status === 'PAUSED')
     ) {
       nextJobs[group.routeGroupId] = {
@@ -801,6 +811,7 @@ export function validateAndImportLegacyCacheJson(params: {
 const RESUMABLE_JOB_STATUS_SET = new Set<RouteJobStatus>([
   'PENDING',
   'READY',
+  'QUEUED',
   'PLACE_RESOLVED',
   'ROUTE_REQUESTED',
   'SEGMENT_COMPLETED',
@@ -1090,7 +1101,9 @@ export function classifyRespondentQueueStatus(params: {
     Number.isFinite(result.totalDistanceMeters) &&
     result.totalDistanceMeters > 0
   ) {
-    return 'COMPLETED_VALID';
+    return result.status === 'BERHASIL_DENGAN_PROKSI'
+      ? 'COMPLETED_PROXY_ESTIMATE'
+      : 'COMPLETED_VALID';
   }
 
   if (
@@ -1098,6 +1111,16 @@ export function classifyRespondentQueueStatus(params: {
     row.geoResolution.precisionClass === 'UNRESOLVED'
   ) {
     return 'SKIPPED_INVALID_ORIGIN';
+  }
+
+  if (
+    result &&
+    result.source !== 'DRY_RUN_MOCK' &&
+    !isOfficialValidStatus(result.status) &&
+    (result.status === 'PARTIAL_RESULT' || result.status === 'INCOMPLETE') &&
+    result.segments.some((s) => s.status === 'COMPLETED' && (s.distanceMeters ?? 0) > 0)
+  ) {
+    return 'PARTIAL_RESULT';
   }
 
   if (
@@ -1134,21 +1157,227 @@ export function classifyRespondentQueueStatus(params: {
     return 'PROCESSING';
   }
 
-  if (job?.status === 'READY' || job?.status === 'PENDING' || job?.status === 'PAUSED') {
+  if (
+    job?.status === 'READY' ||
+    job?.status === 'QUEUED' ||
+    job?.status === 'PENDING' ||
+    job?.status === 'PAUSED'
+  ) {
     return 'QUEUED';
   }
 
-  return 'CLASSIFIED_READY';
+  if (
+    row.modePlan.decisionCategory === 'EXPLICIT' ||
+    row.modePlan.decisionCategory === 'INFERRED'
+  ) {
+    return group?.isEligibleForApi ? 'ROUTE_READY' : 'MODE_CLASSIFIED';
+  }
+
+  return 'ROUTE_READY';
+}
+
+export function isGroupRecoverableHeldTransit(
+  snapshot: PersistedWorkspaceSnapshot,
+  group: RouteGroup
+): boolean {
+  if (!group.isEligibleForApi) return false;
+  const result: RouteGroupResult | undefined = snapshot.results[group.routeFingerprint];
+  const resultStatus: OutputCalculationStatus | undefined = result?.status;
+  if (isReusableValidCacheResult(result)) return false;
+
+  const job = snapshot.jobs[group.routeGroupId];
+  const hasTransitPlan =
+    group.modePlan.isMultimodal ||
+    group.modePlan.segments.some((s) => s.requiresServiceVerification || s.isTransit);
+  if (!hasTransitPlan) return false;
+
+  if (
+    resultStatus === 'SERVICE_UNVERIFIED' ||
+    resultStatus === 'TRANSFER_BELUM_TERVERIFIKASI'
+  ) {
+    return true;
+  }
+
+  const overrides = snapshot.portableState?.respondentMeta || {};
+  if (
+    group.respondentIds.some((id) => {
+      const ov = overrides[id];
+      return ov?.forcedStatus === 'SERVICE_UNVERIFIED' || ov?.forcedStatus === 'TRANSFER_UNVERIFIED';
+    })
+  ) {
+    return true;
+  }
+
+  if (
+    job?.status === 'NEEDS_REVIEW' &&
+    resultStatus !== 'MODE_TIDAK_TERSEDIA' &&
+    resultStatus !== 'PERLU_REVIEW' &&
+    resultStatus !== 'DILEWATI'
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function countRecoverableHeldTransitRoutes(snapshot: PersistedWorkspaceSnapshot): {
+  heldGroupCount: number;
+  heldRespondentCount: number;
+} {
+  let heldGroupCount = 0;
+  let heldRespondentCount = 0;
+  for (const group of snapshot.routeGroups) {
+    if (isGroupRecoverableHeldTransit(snapshot, group)) {
+      heldGroupCount += 1;
+      heldRespondentCount += group.respondentCount;
+    }
+  }
+  return {heldGroupCount, heldRespondentCount};
+}
+
+/**
+ * Unlocks eligible transit routes that were previously held with SERVICE_UNVERIFIED
+ * or TRANSFER_UNVERIFIED/TRANSFER_BELUM_TERVERIFIKASI so they enter the active execution queue
+ * using upgraded verification rules & transit registry without touching COMPLETED_VALID rows.
+ */
+export function reprocessHeldTransitRoutes(
+  snapshot: PersistedWorkspaceSnapshot,
+  seedCache?: SeedRouteCacheStore | null
+): {
+  snapshot: PersistedWorkspaceSnapshot;
+  unlockedGroupCount: number;
+  unlockedRespondentCount: number;
+} {
+  const next = structuredClone(snapshot);
+  const nowIso = new Date().toISOString();
+  let unlockedGroupCount = 0;
+  let unlockedRespondentCount = 0;
+  const newAuditEvents: AuditEventRecord[] = [];
+
+  for (const group of next.routeGroups) {
+    if (!isGroupRecoverableHeldTransit(next, group)) {
+      continue;
+    }
+
+    const existingResult = next.results[group.routeFingerprint];
+    const previousStatus: OutputCalculationStatus =
+      existingResult?.status || 'SERVICE_UNVERIFIED';
+    const previousReason =
+      existingResult?.humanReason ||
+      next.jobs[group.routeGroupId]?.lastErrorMessage ||
+      'Ditahan pada eksekusi sebelumnya (SERVICE_UNVERIFIED / TRANSFER_UNVERIFIED).';
+
+    // Preserve completed valid partial segments if any exist (never delete valid work!)
+    const completedPartialSegments = (existingResult?.segments || []).filter(
+      (s) => s.status === 'COMPLETED' && s.distanceMeters !== null && s.distanceMeters > 0 && s.source !== 'DRY_RUN_MOCK'
+    );
+
+    if (existingResult) {
+      const historyEntry = {
+        reprocessedAt: nowIso,
+        previousStatus,
+        previousReason,
+        action: 'REPROCESS_HELD_TRANSIT_ROUTES',
+      };
+      if (completedPartialSegments.length > 0 && group.modePlan.isMultimodal) {
+        next.results[group.routeFingerprint] = {
+          ...existingResult,
+          status: 'PARTIAL_RESULT',
+          totalDistanceMeters: null,
+          totalDistanceKm: null,
+          segments: completedPartialSegments,
+          humanReason: `Dibuka ulang untuk pemrosesan transit (${completedPartialSegments.length} segmen parsial tetap dipertahankan). Alasan sebelumnya: ${previousReason}`,
+          notes: [
+            ...(existingResult.notes || []),
+            `[${nowIso}] REPROCESS_HELD_TRANSIT_ROUTES (status sebelumnya: ${previousStatus}: ${previousReason})`,
+          ],
+          reprocessHistory: [...(existingResult.reprocessHistory || []), historyEntry],
+        };
+      } else {
+        // Keep history in auditEvents & remove stale unverified result so queue executes cleanly
+        delete next.results[group.routeFingerprint];
+      }
+    }
+
+    // Clear portable forcedStatus override for respondents in this unlocked group
+    if (next.portableState?.respondentMeta) {
+      for (const rId of group.respondentIds) {
+        const ov = next.portableState.respondentMeta[rId];
+        if (ov && (ov.forcedStatus === 'SERVICE_UNVERIFIED' || ov.forcedStatus === 'TRANSFER_UNVERIFIED')) {
+          next.portableState.respondentMeta[rId] = {
+            ...ov,
+            forcedStatus: undefined,
+            reviewReason: null,
+            updatedAt: nowIso,
+          };
+        }
+      }
+    }
+
+    const existingJob = next.jobs[group.routeGroupId];
+    next.jobs[group.routeGroupId] = {
+      jobId: existingJob?.jobId || `job_${group.routeGroupId}`,
+      idempotencyKey:
+        existingJob?.idempotencyKey ||
+        `${next.metadata?.datasetFingerprint || 'ds'}::${group.routeFingerprint}`,
+      datasetFingerprint: next.metadata?.datasetFingerprint || 'ds',
+      routeGroupId: group.routeGroupId,
+      routeFingerprint: group.routeFingerprint,
+      status: 'QUEUED',
+      checkpointStage:
+        completedPartialSegments.length > 0 ? 'SEGMENT_COMPLETED' : 'PENDING',
+      priorityTier: computePriorityTier(group),
+      attemptCount: existingJob?.attemptCount || 0,
+      lastErrorCategory: null,
+      lastErrorMessage: null,
+      completedSegmentIndices: completedPartialSegments.map((s) => s.segmentIndex),
+      updatedAt: nowIso,
+    };
+
+    newAuditEvents.push({
+      id: `evt_${Date.now()}_${group.routeGroupId}_reproc`,
+      timestamp: nowIso,
+      datasetFingerprint: next.metadata?.datasetFingerprint || 'none',
+      jobId: next.jobs[group.routeGroupId].jobId,
+      routeGroupId: group.routeGroupId,
+      action: 'REPROCESS_HELD_TRANSIT_ROUTE',
+      result: 'QUEUED',
+      errorCategory: null,
+      retryCount: 0,
+      source: 'SYSTEM',
+      message: scrubSensitiveText(
+        `${group.routeGroupId} (${group.respondentCount} responden) dibuka ulang dari ${previousStatus} ke QUEUED. Alasan sebelumnya: ${previousReason}`
+      ),
+    });
+
+    unlockedGroupCount += 1;
+    unlockedRespondentCount += group.respondentCount;
+  }
+
+  if (newAuditEvents.length > 0) {
+    next.auditEvents = [...next.auditEvents.slice(-450), ...newAuditEvents];
+  }
+
+  const rebuilt = rebuildQueueAndCheckpoint(next, seedCache);
+  return {
+    snapshot: rebuilt,
+    unlockedGroupCount,
+    unlockedRespondentCount,
+  };
 }
 
 export function computeRespondentQueueCounts(
   snapshot: PersistedWorkspaceSnapshot
 ): Record<RespondentQueueStatus, number> {
   const counts: Record<RespondentQueueStatus, number> = {
+    MODE_CLASSIFIED: 0,
+    ROUTE_READY: 0,
     CLASSIFIED_READY: 0,
     QUEUED: 0,
     PROCESSING: 0,
     COMPLETED_VALID: 0,
+    COMPLETED_PROXY_ESTIMATE: 0,
+    PARTIAL_RESULT: 0,
     REVIEW_REQUIRED: 0,
     FAILED_RETRYABLE: 0,
     FAILED_FINAL: 0,
@@ -1169,6 +1398,112 @@ export function computeRespondentQueueCounts(
   }
 
   return counts;
+}
+
+export interface DashboardProgressSummary {
+  totalRespondents: number;
+  modeClassifiedCount: number;
+  readyToCalculateCount: number;
+  readyJobsCount: number;
+  queuedJobsCount: number;
+  processingJobsCount: number;
+  completedJobsCount: number;
+  heldTransitRecoverableCount: number;
+  processingCount: number;
+  completedValidCount: number;
+  completedProxyCount: number;
+  completedOfficialTotalCount: number;
+  partialResultCount: number;
+  reviewRequiredCount: number;
+  skippedInvalidOriginCount: number;
+  failedCount: number;
+  remainingExecutableRespondents: number;
+  remainingExecutableJobs: number;
+  queueCounts: Record<RespondentQueueStatus, number>;
+}
+
+export function computeDashboardProgressSummary(
+  snapshot: PersistedWorkspaceSnapshot
+): DashboardProgressSummary {
+  const queueCounts = computeRespondentQueueCounts(snapshot);
+  const groupById = new Map<string, RouteGroup>();
+  for (const g of snapshot.routeGroups) {
+    groupById.set(g.routeGroupId, g);
+  }
+
+  let modeClassifiedCount = 0;
+  for (const row of snapshot.rows) {
+    if (
+      row.modePlan.decisionCategory === 'EXPLICIT' ||
+      row.modePlan.decisionCategory === 'INFERRED'
+    ) {
+      modeClassifiedCount += 1;
+    }
+  }
+
+  let remainingExecutableJobs = 0;
+  let remainingExecutableRespondents = 0;
+  let readyJobsCount = 0;
+  let queuedJobsCount = 0;
+  let processingJobsCount = 0;
+  let completedJobsCount = 0;
+
+  for (const group of snapshot.routeGroups) {
+    const job = snapshot.jobs[group.routeGroupId];
+    const result = snapshot.results[group.routeFingerprint];
+    if (job?.status === 'COMPLETED' || job?.status === 'COMPLETED_FROM_CACHE' || isReusableValidCacheResult(result)) {
+      completedJobsCount += 1;
+    } else if (
+      job?.status === 'RUNNING' ||
+      job?.status === 'PLACE_RESOLVED' ||
+      job?.status === 'ROUTE_REQUESTED' ||
+      job?.status === 'SEGMENT_COMPLETED' ||
+      job?.status === 'ROUTE_VALIDATED'
+    ) {
+      processingJobsCount += 1;
+    } else if (job?.status === 'QUEUED' || job?.status === 'PAUSED' || job?.status === 'FAILED_RETRYABLE') {
+      queuedJobsCount += 1;
+    } else if (job?.status === 'READY' || job?.status === 'PENDING') {
+      readyJobsCount += 1;
+    }
+
+    if (!group.isEligibleForApi) continue;
+    if (isReusableValidCacheResult(result)) continue;
+    if (!job || isResumableJobStatus(job.status)) {
+      remainingExecutableJobs += 1;
+      remainingExecutableRespondents += group.respondentCount;
+    }
+  }
+
+  const held = countRecoverableHeldTransitRoutes(snapshot);
+  const readyToCalculateCount =
+    queueCounts.ROUTE_READY +
+    queueCounts.MODE_CLASSIFIED +
+    queueCounts.CLASSIFIED_READY +
+    queueCounts.QUEUED;
+
+  return {
+    totalRespondents: snapshot.rows.length,
+    modeClassifiedCount,
+    readyToCalculateCount,
+    readyJobsCount,
+    queuedJobsCount,
+    processingJobsCount,
+    completedJobsCount,
+    heldTransitRecoverableCount: held.heldRespondentCount,
+    processingCount: queueCounts.PROCESSING,
+    completedValidCount: queueCounts.COMPLETED_VALID,
+    completedProxyCount: queueCounts.COMPLETED_PROXY_ESTIMATE,
+    completedOfficialTotalCount:
+      queueCounts.COMPLETED_VALID + queueCounts.COMPLETED_PROXY_ESTIMATE,
+    partialResultCount: queueCounts.PARTIAL_RESULT,
+    reviewRequiredCount: queueCounts.REVIEW_REQUIRED,
+    skippedInvalidOriginCount: queueCounts.SKIPPED_INVALID_ORIGIN,
+    failedCount: queueCounts.FAILED_FINAL + queueCounts.FAILED_RETRYABLE,
+    remainingExecutableRespondents,
+    remainingExecutableJobs,
+    queueCounts,
+  };
 }
 
 /**
@@ -1268,7 +1603,7 @@ export function rebuildQueueAndCheckpoint(
     stopReasonCode = 'NONE';
     stopReasonMessage = null;
     canAutoContinue = true;
-    requiredAction = `Siap memproses ${queueCounts.QUEUED + queueCounts.CLASSIFIED_READY + queueCounts.FAILED_RETRYABLE} responden (${pendingJobs} grup antrean) mulai dari ${cursor.nextPendingRespondentId || 'responden pertama'}. Klik MULAI HITUNG YANG BELUM SELESAI.`;
+    requiredAction = `Siap memproses ${queueCounts.QUEUED + queueCounts.ROUTE_READY + queueCounts.MODE_CLASSIFIED + queueCounts.CLASSIFIED_READY + queueCounts.FAILED_RETRYABLE} responden (${pendingJobs} grup antrean) mulai dari ${cursor.nextPendingRespondentId || 'responden pertama'}. Klik MULAI HITUNG YANG BELUM SELESAI.`;
   }
 
   return {
@@ -1463,6 +1798,13 @@ export class BatchJobRunner {
 
     const snapshot = params.snapshot;
     const {gateway, repository, seedCache, callbacks} = params;
+    if (this.resultSourceMode !== 'DRY_RUN_MOCK' && gateway.mode === 'MOCK') {
+      this.running = false;
+      throw new Error(
+        'Mode LIVE tidak boleh menggunakan MockMapsGateway / DRY_RUN_MOCK. Gunakan ServerProxyMapsGateway atau aktifkan Simulasi Dry-Run secara eksplisit.'
+      );
+    }
+
     const isDryRun = gateway.mode === 'MOCK' || this.resultSourceMode === 'DRY_RUN_MOCK';
     const resultSource: ResultSourceType = isDryRun ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE';
 
@@ -1474,6 +1816,13 @@ export class BatchJobRunner {
       seedCache,
       destination: snapshot.settings.destination,
     });
+
+    // Explicitly transition eligible READY / PENDING jobs into QUEUED when batch run starts
+    for (const job of Object.values(snapshot.jobs)) {
+      if (job.status === 'READY' || job.status === 'PENDING') {
+        job.status = 'QUEUED';
+      }
+    }
 
     const groupById = new Map<string, RouteGroup>();
     for (const g of snapshot.routeGroups) {
@@ -1795,11 +2144,12 @@ export class BatchJobRunner {
           }
 
           // ==================================================================
-          // LAYER 4: COMPUTE ROUTES (Single-Mode vs Sequential Multimodal)
+          // LAYER 4: COMPUTE ROUTES (Segment Cache -> Single-Mode vs Sequential Multimodal)
           // ==================================================================
           job.checkpointStage = 'ROUTE_REQUESTED';
           let segments: RouteSegmentResult[] = [];
           let candidates = [];
+          const newSegmentCacheEntries: SegmentCacheEntry[] = [];
 
           if (group.modePlan.isMultimodal) {
             const prevPartial = isDryRun
@@ -1813,9 +2163,10 @@ export class BatchJobRunner {
               geoResolution: group.geoResolution,
               departureProfile: snapshot.settings.departureProfile,
               existingCompletedSegments: prevPartial,
+              segmentCache: isDryRun ? undefined : snapshot.segmentCache,
               resultSource: isDryRun ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE',
               routeGroupId: group.routeGroupId,
-              onSegmentCompleted: async (segmentsSoFar) => {
+              onSegmentCompleted: async (segmentsSoFar, cacheEntriesSoFar) => {
                 if (isDryRun) return;
                 const completedIdx = segmentsSoFar
                   .filter((s) => s.status === 'COMPLETED' && s.source !== 'DRY_RUN_MOCK')
@@ -1826,7 +2177,7 @@ export class BatchJobRunner {
                 const partialResult: RouteGroupResult = {
                   routeGroupId: group.routeGroupId,
                   routeFingerprint: group.routeFingerprint,
-                  status: 'INCOMPLETE',
+                  status: 'PARTIAL_RESULT',
                   source: resultSource,
                   cacheLayerHit: 'LAYER_4_GOOGLE_MAPS_LIVE',
                   resolvedOrigin: originPlace!,
@@ -1853,12 +2204,16 @@ export class BatchJobRunner {
                   snapshot,
                   job,
                   result: partialResult,
+                  segmentCacheEntries: cacheEntriesSoFar,
                   checkpoint: this.buildCheckpoint(snapshot, 'RUNNING', counters),
                 });
               },
             });
             candidates = [mm.candidate];
             segments = mm.segments;
+            if (!isDryRun && mm.newlyComputedCacheEntries.length > 0) {
+              newSegmentCacheEntries.push(...mm.newlyComputedCacheEntries);
+            }
             if (!isDryRun) {
               physicalRoutesInAttempt += mm.physicalRequests;
               billableInAttempt += mm.billableElements;
@@ -1879,6 +2234,139 @@ export class BatchJobRunner {
                 message: 'Moda responden tidak memiliki mapping mode provider.',
               });
             }
+
+            // Single-Mode Persistent Segment Cache Check (0 API calls when matching origin+dest+mode+service+profile+versions)
+            const singleSegFp = buildSegmentFingerprint({
+              origin: originPlace,
+              destination: snapshot.settings.destination,
+              canonicalModeId: segPlan.canonicalModeId,
+              serviceId: segPlan.serviceId,
+              departureProfileKey: group.departureProfileKey,
+            });
+            const segCacheHit = !isDryRun ? snapshot.segmentCache?.[singleSegFp] : undefined;
+            const segCacheValid =
+              Boolean(segCacheHit) &&
+              (segCacheHit!.source as string) !== 'DRY_RUN_MOCK' &&
+              segCacheHit!.algorithmVersion === ALGORITHM_VERSION &&
+              segCacheHit!.transitRegistryVersion === TRANSIT_REGISTRY_VERSION &&
+              isCacheEntryFresh(segCacheHit!.expiresAt) &&
+              segCacheHit!.segment.status === 'COMPLETED' &&
+              (segCacheHit!.segment.distanceMeters ?? 0) > 0 &&
+              (!segPlan.requiresServiceVerification ||
+                (segCacheHit!.candidateObservedSteps?.length
+                  ? verifyTransitServiceEvidence({
+                      expectedModeId: segPlan.canonicalModeId,
+                      observedSteps: segCacheHit!.candidateObservedSteps,
+                    }).verified
+                  : segCacheHit!.segment.serviceVerificationStatus === 'VERIFIED'));
+
+            if (segCacheValid && segCacheHit) {
+              const nowIso = new Date().toISOString();
+              const cachedSeg: RouteSegmentResult = {
+                ...segCacheHit.segment,
+                segmentIndex: 1,
+                rawModeText: segPlan.rawSegmentText,
+                source: 'CACHE_GOOGLE_MAPS',
+                cacheHitSource: 'SEGMENT_CACHE',
+              };
+              const distMeters = Math.round(cachedSeg.distanceMeters || 0);
+              const cachedResult: RouteGroupResult = {
+                routeGroupId: group.routeGroupId,
+                routeFingerprint: group.routeFingerprint,
+                status: group.geoResolution.isProxy
+                  ? 'BERHASIL_DENGAN_PROKSI'
+                  : 'BERHASIL_DARI_CACHE',
+                source: 'CACHE_GOOGLE_MAPS',
+                cacheLayerHit: 'SEGMENT_CACHE',
+                resolvedOrigin: originPlace,
+                destination: snapshot.settings.destination,
+                totalDistanceMeters: distMeters,
+                totalDistanceKm: metersToKm2Decimals(distMeters),
+                transitDistanceMeters: cachedSeg.transitDistanceMeters ?? 0,
+                walkingDistanceMeters: cachedSeg.walkingAccessMeters ?? 0,
+                durationSecondsInfoOnly: cachedSeg.durationSeconds ?? null,
+                distanceValidation: validateNetworkDistance({
+                  origin: originPlace,
+                  destination: snapshot.settings.destination,
+                  networkDistanceMeters: distMeters,
+                  segments: [cachedSeg],
+                  isMultimodal: false,
+                }),
+                segments: [cachedSeg],
+                selectionAudit: null,
+                calculatedAt: nowIso,
+                expiresAt: segCacheHit.expiresAt,
+                policyVersion: snapshot.settings.policy.policyVersion,
+                algorithmVersion: ALGORITHM_VERSION,
+                providerSchemaVersion: PROVIDER_SCHEMA_VERSION,
+                cacheSchemaVersion: CACHE_SCHEMA_VERSION,
+                transitRegistryVersion: TRANSIT_REGISTRY_VERSION,
+                departureProfileKey: group.departureProfileKey,
+                humanReason: `Jarak diambil dari Segment Cache (${(distMeters / 1000).toFixed(2)} km) — 0 permintaan Google Maps API.`,
+                notes: [
+                  `Segment Cache Hit (${singleSegFp}) — 0 API call.`,
+                  ...(group.geoResolution.proxyMethodNote ? [group.geoResolution.proxyMethodNote] : []),
+                ],
+              };
+              job.status = 'COMPLETED_FROM_CACHE';
+              job.checkpointStage = 'COMPLETED';
+              job.completedSegmentIndices = [1];
+              job.lastErrorCategory = null;
+              job.lastErrorMessage = null;
+              job.updatedAt = nowIso;
+              consecutiveTransientFailures = 0;
+              this.lastCompletedCursor = {
+                respondentId: lastRespondentInGroup,
+                routeGroupId: group.routeGroupId,
+              };
+              jobLogs.push({
+                id: `plog_${Date.now()}_${group.routeGroupId}_segcache`,
+                correlationId: `segc_${group.routeGroupId}`,
+                timestamp: nowIso,
+                routeGroupId: group.routeGroupId,
+                segmentId: 'SEG-1',
+                slotId: activeSlotId,
+                slotAlias: activeSlotAlias,
+                projectLabel: snapshot.settings.providerProjectScopeLabel,
+                service: 'ROUTES_API_V2',
+                operation: 'SEGMENT_CACHE_HIT',
+                cacheOutcome: 'HIT_IDB',
+                retryCount: 0,
+                durationMs: 0,
+                httpStatus: null,
+                providerErrorCode: null,
+                actuallySentToGoogle: false,
+                physicalRequestCount: 0,
+                note: `Segment Cache Hit untuk ${group.routeGroupId} (0 API call).`,
+              });
+              const cp = this.buildCheckpoint(snapshot, 'RUNNING', counters);
+              await safePersistJob({
+                snapshot,
+                job,
+                result: cachedResult,
+                place: newlyResolvedPlace,
+                checkpoint: cp,
+                physicalApiLogs: jobLogs,
+                auditEvent: {
+                  id: `evt_${Date.now()}_${group.routeGroupId}_segc`,
+                  timestamp: nowIso,
+                  datasetFingerprint: snapshot.metadata?.datasetFingerprint || 'none',
+                  jobId: job.jobId,
+                  routeGroupId: group.routeGroupId,
+                  action: 'SEGMENT_CACHE_HIT',
+                  result: cachedResult.status,
+                  errorCategory: null,
+                  retryCount: 0,
+                  source: 'CACHE_GOOGLE_MAPS',
+                  message: scrubSensitiveText(
+                    `${group.routeGroupId} (${group.respondentCount} responden): ${cachedResult.status} dari Segment Cache (0 API call).`
+                  ),
+                },
+              });
+              callbacks?.onSnapshotUpdate?.({...snapshot});
+              return;
+            }
+
             const routeRes = await gateway.computeRoutes({
               origin: originPlace,
               destination: snapshot.settings.destination,
@@ -1904,7 +2392,7 @@ export class BatchJobRunner {
           // ==================================================================
           // APPLY POLICY: RESPONDENT-FIRST, DISTANCE-SECOND + GEODESIC GUARD
           // ==================================================================
-          const selection = selectBestRouteCandidate({
+          let selection = selectBestRouteCandidate({
             modePlan: group.modePlan,
             geoResolution: group.geoResolution,
             candidates,
@@ -1913,14 +2401,94 @@ export class BatchJobRunner {
             successStatusOverride: 'BERHASIL_GOOGLE_MAPS',
           });
 
+          // Honest Proxy Feeder+Transit fallback (e.g. M-013 Kabupaten Tangerang + TransJakarta)
+          // ONLY when origin is an administrative proxy and direct TRANSIT returned unverified/empty
+          if (
+            !group.modePlan.isMultimodal &&
+            !isOfficialValidStatus(selection.status) &&
+            group.geoResolution.isProxy &&
+            group.modePlan.segments[0]?.canonicalModeId === 'TRANSJAKARTA' &&
+            selection.status !== 'PERLU_REVIEW'
+          ) {
+            const feederSegPlan = {
+              ...group.modePlan.segments[0],
+              segmentIndex: 1,
+              rawSegmentText: 'Akses Pengumpan Menuju Simpul TransJakarta',
+              canonicalModeId: 'ANGKOT' as const,
+              canonicalLabel: 'Angkutan Pengumpan / Bus Menuju Simpul TransJakarta (Proksi)',
+              providerTravelMode: 'DRIVE' as const,
+              segmentRole: 'ACCESS_FEEDER' as const,
+              granularRole: 'PUBLIC_TRANSPORT_FEEDER' as const,
+              serviceCategory: 'ANGKUTAN_UMUM_LOKAL' as const,
+              serviceId: 'angkot',
+              isTransit: false,
+              requiresServiceVerification: false,
+            };
+            const mainTjPlan = {
+              ...group.modePlan.segments[0],
+              segmentIndex: 2,
+              segmentRole: 'MAIN_MODE' as const,
+              granularRole: 'PUBLIC_TRANSPORT_TRUNK' as const,
+            };
+            const proxyFallbackPlan = {
+              ...group.modePlan,
+              isMultimodal: true,
+              segments: [feederSegPlan, mainTjPlan],
+            };
+            const mmFallback = await executeMultimodalSequence({
+              gateway,
+              origin: originPlace,
+              destination: snapshot.settings.destination,
+              modePlan: proxyFallbackPlan,
+              geoResolution: group.geoResolution,
+              departureProfile: snapshot.settings.departureProfile,
+              segmentCache: isDryRun ? undefined : snapshot.segmentCache,
+              resultSource: isDryRun ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE',
+              routeGroupId: group.routeGroupId,
+            });
+            const fbSel = selectBestRouteCandidate({
+              modePlan: proxyFallbackPlan,
+              geoResolution: group.geoResolution,
+              candidates: [mmFallback.candidate],
+              destination: snapshot.settings.destination,
+              policy: snapshot.settings.policy,
+              successStatusOverride: 'BERHASIL_GOOGLE_MAPS',
+            });
+            if (isOfficialValidStatus(fbSel.status)) {
+              selection = fbSel;
+              segments = mmFallback.segments;
+              if (!isDryRun && mmFallback.newlyComputedCacheEntries.length > 0) {
+                newSegmentCacheEntries.push(...mmFallback.newlyComputedCacheEntries);
+              }
+              if (!isDryRun) {
+                physicalRoutesInAttempt += mmFallback.physicalRequests;
+                billableInAttempt += mmFallback.billableElements;
+                counters.sessionRoutes += mmFallback.physicalRequests;
+                counters.sessionBillable += mmFallback.billableElements;
+              }
+            }
+          }
+
           const nowIso = new Date().toISOString();
           const selected = selection.selected;
 
-          if (!group.modePlan.isMultimodal && selected && group.modePlan.segments[0]) {
+          if (!group.modePlan.isMultimodal && segments.length === 0 && group.modePlan.segments[0]) {
             const segPlan = group.modePlan.segments[0];
-            const firstTransitStep = selected.observedSteps.find((s) => s.travelMode === 'TRANSIT');
-            segments = [
-              {
+            if (selected) {
+              const firstTransitStep = selected.observedSteps.find((s) => s.travelMode === 'TRANSIT');
+              const lastTransitStep = [...selected.observedSteps].reverse().find((s) => s.travelMode === 'TRANSIT');
+              const svcCheck = segPlan.requiresServiceVerification
+                ? verifyTransitServiceEvidence({
+                    expectedModeId: segPlan.canonicalModeId,
+                    observedSteps: selected.observedSteps,
+                  })
+                : null;
+              const svcTier: ServiceVerificationTier = svcCheck
+                ? svcCheck.verified
+                  ? svcCheck.tier
+                  : 'INFERRED_SERVICE'
+                : 'NOT_APPLICABLE';
+              const builtSeg: RouteSegmentResult = {
                 segmentIndex: 1,
                 rawModeText: segPlan.rawSegmentText,
                 canonicalModeId: segPlan.canonicalModeId,
@@ -1928,9 +2496,12 @@ export class BatchJobRunner {
                 granularRole: segPlan.granularRole,
                 serviceCategory: segPlan.serviceCategory,
                 serviceId: segPlan.serviceId,
-                serviceNameObserved: firstTransitStep?.lineName || segPlan.canonicalLabel,
-                agencyNameObserved: firstTransitStep?.agencyName || null,
-                lineNameObserved: firstTransitStep?.lineName || firstTransitStep?.lineShortName || null,
+                serviceNameObserved: svcCheck?.observedLine || firstTransitStep?.lineName || segPlan.canonicalLabel,
+                agencyNameObserved: svcCheck?.observedAgency || firstTransitStep?.agencyName || null,
+                lineNameObserved: svcCheck?.observedLine || firstTransitStep?.lineName || firstTransitStep?.lineShortName || null,
+                vehicleTypeObserved: svcCheck?.observedVehicleTypes[0] || firstTransitStep?.vehicleType || null,
+                departureStopObserved: firstTransitStep?.departureStop || svcCheck?.observedStops[0] || null,
+                arrivalStopObserved: lastTransitStep?.arrivalStop || firstTransitStep?.arrivalStop || null,
                 originLabel: originPlace.displayName,
                 originPlaceId: originPlace.placeId,
                 originLat: originPlace.lat,
@@ -1944,16 +2515,114 @@ export class BatchJobRunner {
                 transitDistanceMeters: selected.transitDistanceMeters,
                 durationSeconds: selected.durationSeconds,
                 source: resultSource,
-                serviceVerificationStatus: segPlan.requiresServiceVerification
-                  ? 'VERIFIED'
-                  : 'NOT_APPLICABLE',
+                serviceVerificationStatus: segPlan.requiresServiceVerification ? 'VERIFIED' : 'NOT_APPLICABLE',
+                serviceVerificationTier: svcTier,
+                serviceVerificationReason: svcCheck?.reason || null,
+                serviceVerificationEvidence: svcCheck?.evidenceMatched || [],
+                serviceMissingEvidence: svcCheck?.missingEvidence || [],
                 transferVerificationStatus: 'NOT_APPLICABLE',
+                hubVerificationTier: 'NOT_APPLICABLE',
+                hubCoordinateSource: null,
                 transferHubName: null,
                 transferNote: null,
+                cacheHitSource: isDryRun ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE',
                 status: 'COMPLETED',
                 errorMessage: null,
-              },
-            ];
+              };
+              segments = [builtSeg];
+
+              if (!isDryRun && builtSeg.distanceMeters && builtSeg.distanceMeters > 0) {
+                const segFp = buildSegmentFingerprint({
+                  origin: originPlace,
+                  destination: snapshot.settings.destination,
+                  canonicalModeId: segPlan.canonicalModeId,
+                  serviceId: segPlan.serviceId,
+                  departureProfileKey: group.departureProfileKey,
+                });
+                newSegmentCacheEntries.push({
+                  segmentFingerprint: segFp,
+                  originKey: buildSegmentPlaceKey(originPlace),
+                  destinationKey: buildSegmentPlaceKey(snapshot.settings.destination),
+                  canonicalModeId: segPlan.canonicalModeId,
+                  serviceId: segPlan.serviceId,
+                  departureProfileKey: group.departureProfileKey,
+                  algorithmVersion: ALGORITHM_VERSION,
+                  transitRegistryVersion: TRANSIT_REGISTRY_VERSION,
+                  source: 'GOOGLE_MAPS_LIVE',
+                  calculatedAt: nowIso,
+                  expiresAt: computeCacheExpiryIso(nowIso, DEFAULT_CACHE_TTL_DAYS),
+                  segment: builtSeg,
+                  candidateObservedSteps: selected.observedSteps,
+                });
+              }
+            } else if (candidates.length > 0 && selection.status === 'SERVICE_UNVERIFIED') {
+              const sample = candidates[0];
+              const firstTransitStep = sample.observedSteps.find((s) => s.travelMode === 'TRANSIT');
+              const lastTransitStep = [...sample.observedSteps].reverse().find((s) => s.travelMode === 'TRANSIT');
+              const svcCheck = verifyTransitServiceEvidence({
+                expectedModeId: segPlan.canonicalModeId,
+                observedSteps: sample.observedSteps,
+              });
+              segments = [
+                {
+                  segmentIndex: 1,
+                  rawModeText: segPlan.rawSegmentText,
+                  canonicalModeId: segPlan.canonicalModeId,
+                  segmentRole: segPlan.segmentRole,
+                  granularRole: segPlan.granularRole,
+                  serviceCategory: segPlan.serviceCategory,
+                  serviceId: segPlan.serviceId,
+                  serviceNameObserved: svcCheck.observedLine,
+                  agencyNameObserved: svcCheck.observedAgency,
+                  lineNameObserved: svcCheck.observedLine,
+                  vehicleTypeObserved: svcCheck.observedVehicleTypes[0] || firstTransitStep?.vehicleType || null,
+                  departureStopObserved: firstTransitStep?.departureStop || null,
+                  arrivalStopObserved: lastTransitStep?.arrivalStop || firstTransitStep?.arrivalStop || null,
+                  originLabel: originPlace.displayName,
+                  originPlaceId: originPlace.placeId,
+                  originLat: originPlace.lat,
+                  originLng: originPlace.lng,
+                  destinationLabel: snapshot.settings.destination.displayName,
+                  destinationPlaceId: snapshot.settings.destination.placeId,
+                  destinationLat: snapshot.settings.destination.lat,
+                  destinationLng: snapshot.settings.destination.lng,
+                  distanceMeters: null,
+                  walkingAccessMeters: null,
+                  transitDistanceMeters: null,
+                  durationSeconds: null,
+                  source: resultSource,
+                  serviceVerificationStatus: 'SERVICE_UNVERIFIED',
+                  serviceVerificationTier: 'SERVICE_UNVERIFIED',
+                  serviceVerificationReason: svcCheck.reason,
+                  serviceVerificationEvidence: svcCheck.evidenceMatched,
+                  serviceMissingEvidence: svcCheck.missingEvidence,
+                  transferVerificationStatus: 'NOT_APPLICABLE',
+                  hubVerificationTier: 'NOT_APPLICABLE',
+                  hubCoordinateSource: null,
+                  transferHubName: null,
+                  transferNote: null,
+                  cacheHitSource: isDryRun ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE',
+                  unverifiedCandidateEvidence: candidates.map((c) => {
+                    const ts = c.observedSteps.find((s) => s.travelMode === 'TRANSIT');
+                    const sc = verifyTransitServiceEvidence({
+                      expectedModeId: segPlan.canonicalModeId,
+                      observedSteps: c.observedSteps,
+                    });
+                    return {
+                      vehicleType: sc.observedVehicleTypes[0] || ts?.vehicleType || null,
+                      agencyName: sc.observedAgency || ts?.agencyName || null,
+                      lineName: sc.observedLine || ts?.lineName || ts?.lineShortName || null,
+                      departureStop: ts?.departureStop || null,
+                      arrivalStop: ts?.arrivalStop || null,
+                      distanceMeters: c.totalDistanceMeters,
+                      missingEvidence: sc.missingEvidence,
+                    };
+                  }),
+                  status: 'INCOMPLETE',
+                  errorMessage: svcCheck.reason,
+                },
+              ];
+            }
           }
 
           const policySucceeded = isOfficialValidStatus(selection.status);
@@ -2010,11 +2679,23 @@ export class BatchJobRunner {
               officialDistanceMeters = null;
               finalReason =
                 distanceValidation.outlierReason ||
-                'Jarak jaringan terdeteksi sebagai outlier dibanding garis lurus geodesik dan ditahan untuk audit.';
+                'Jarak jaringan gagal validasi integritas segmen dan ditahan untuk audit.';
               notes.push(finalReason);
+            } else if (distanceValidation.hasAnomalyWarning && distanceValidation.anomalyWarningReason) {
+              notes.push(distanceValidation.anomalyWarningReason);
             }
           } else {
             officialDistanceMeters = null;
+            if (
+              !isDryRun &&
+              selection.status === 'INCOMPLETE' &&
+              segments.some((s) => s.status === 'COMPLETED' && (s.distanceMeters ?? 0) > 0)
+            ) {
+              finalStatus = 'PARTIAL_RESULT';
+              finalReason =
+                'Sebagian segmen multimoda selesai dan tersimpan, tetapi segmen lanjutan belum memperoleh jarak valid (PARTIAL_RESULT — tidak dilakukan penjumlahan penuh atau fabrikasi segmen).';
+              notes.push(finalReason);
+            }
           }
 
           const isOfficialCompleted = !isDryRun && isOfficialValidStatus(finalStatus) && officialDistanceMeters !== null;
@@ -2053,12 +2734,22 @@ export class BatchJobRunner {
             ),
           });
 
+          const allSegmentsFromSegCache =
+            !isDryRun &&
+            physicalRoutesInAttempt === 0 &&
+            segments.length > 0 &&
+            segments.every((s) => s.cacheHitSource === 'SEGMENT_CACHE');
+
           const result: RouteGroupResult = {
             routeGroupId: group.routeGroupId,
             routeFingerprint: group.routeFingerprint,
             status: finalStatus,
-            source: resultSource,
-            cacheLayerHit: isDryRun ? 'DRY_RUN_SIMULATION' : 'LAYER_4_GOOGLE_MAPS_LIVE',
+            source: allSegmentsFromSegCache ? 'CACHE_GOOGLE_MAPS' : resultSource,
+            cacheLayerHit: isDryRun
+              ? 'DRY_RUN_SIMULATION'
+              : allSegmentsFromSegCache
+                ? 'SEGMENT_CACHE'
+                : 'LAYER_4_GOOGLE_MAPS_LIVE',
             resolvedOrigin: originPlace,
             destination: snapshot.settings.destination,
             totalDistanceMeters: officialDistanceMeters,
@@ -2115,6 +2806,8 @@ export class BatchJobRunner {
             job,
             result,
             place: newlyResolvedPlace,
+            segmentCacheEntries:
+              !isDryRun && newSegmentCacheEntries.length > 0 ? newSegmentCacheEntries : undefined,
             checkpoint: cp,
             auditEvent,
             physicalApiLogs: jobLogs,
@@ -2139,9 +2832,14 @@ export class BatchJobRunner {
             counters.sessionBillable += 1;
           }
 
-          // If backend proxy performed a SAFE failover for KEY_INVALID / API_NOT_ENABLED / PROJECT_CONFIGURATION_ERROR
-          // (NEVER for QUOTA_EXCEEDED, BILLING_DISABLED, or RATE_LIMITED), sync local slot and retry cleanly!
+          // If backend proxy performed failover to a verified standby slot on a DIFFERENT GCP project
+          // (allowed for QUOTA_EXCEEDED, RATE_LIMITED, KEY_INVALID, API_NOT_ENABLED, PROJECT_CONFIGURATION_ERROR;
+          // strictly forbidden for BILLING_DISABLED and INVALID_REQUEST), sync local slot and continue!
           const failoverEligibleCategory =
+            gwErr.category === 'QUOTA_EXCEEDED' ||
+            gwErr.category === 'QUOTA' ||
+            gwErr.category === 'RATE_LIMITED' ||
+            gwErr.category === 'RATE_LIMIT' ||
             gwErr.category === 'KEY_INVALID' ||
             gwErr.category === 'AUTHENTICATION' ||
             gwErr.category === 'API_NOT_ENABLED' ||
@@ -2154,7 +2852,7 @@ export class BatchJobRunner {
               slotId: toSlot,
               slotAlias: toSlot,
               projectLabel: `Failover:${toSlot}`,
-              reason: `Failover aman dari ${fromSlot} ke ${toSlot} karena ${gwErr.category}.`,
+              reason: `Failover otomatis aman dari ${fromSlot} ke ${toSlot} karena ${gwErr.category}.`,
             });
             snapshot.settings = switched.snapshot.settings;
             snapshot.slotSwitchLogs = switched.snapshot.slotSwitchLogs;
@@ -2319,10 +3017,17 @@ export class BatchJobRunner {
             return;
           }
 
-          const finalStatus: OutputCalculationStatus =
-            gwErr.category === 'ROUTE_NOT_FOUND' ||
-            gwErr.category === 'NO_ROUTE' ||
-            gwErr.category === 'MODE_UNSUPPORTED'
+          const existingPartial = snapshot.results[group.routeFingerprint];
+          const completedPartialSegments = (existingPartial?.segments || []).filter(
+            (s) => s.status === 'COMPLETED' && (s.distanceMeters ?? 0) > 0 && s.source !== 'DRY_RUN_MOCK'
+          );
+          const hasPartialSegments = completedPartialSegments.length > 0 && group.modePlan.isMultimodal;
+
+          const finalStatus: OutputCalculationStatus = hasPartialSegments
+            ? 'PARTIAL_RESULT'
+            : gwErr.category === 'ROUTE_NOT_FOUND' ||
+                gwErr.category === 'NO_ROUTE' ||
+                gwErr.category === 'MODE_UNSUPPORTED'
               ? 'MODE_TIDAK_TERSEDIA'
               : 'GAGAL_API';
 
@@ -2331,14 +3036,14 @@ export class BatchJobRunner {
             routeFingerprint: group.routeFingerprint,
             status: finalStatus,
             source: resultSource,
-            resolvedOrigin: null,
+            resolvedOrigin: existingPartial?.resolvedOrigin || null,
             destination: snapshot.settings.destination,
             totalDistanceMeters: null,
             totalDistanceKm: null,
             transitDistanceMeters: null,
             walkingDistanceMeters: null,
             durationSecondsInfoOnly: null,
-            segments: [],
+            segments: hasPartialSegments ? completedPartialSegments : [],
             selectionAudit: null,
             calculatedAt: nowIso,
             expiresAt: null,
@@ -2348,12 +3053,14 @@ export class BatchJobRunner {
             cacheSchemaVersion: CACHE_SCHEMA_VERSION,
             transitRegistryVersion: TRANSIT_REGISTRY_VERSION,
             departureProfileKey: group.departureProfileKey,
-            humanReason: `${gwErr.category}: ${gwErr.message}`,
+            humanReason: hasPartialSegments
+              ? `${completedPartialSegments.length}/${group.modePlan.segments.length} segmen tersimpan, segmen lanjutan gagal (${gwErr.category}: ${gwErr.message}) — PARTIAL_RESULT.`
+              : `${gwErr.category}: ${gwErr.message}`,
             notes: [gwErr.userActionHint],
           };
 
-          job.status = 'FAILED_FINAL';
-          job.checkpointStage = 'FAILED_FINAL';
+          job.status = hasPartialSegments ? 'NEEDS_REVIEW' : 'FAILED_FINAL';
+          job.checkpointStage = hasPartialSegments ? 'NEEDS_REVIEW' : 'FAILED_FINAL';
           const cp = this.buildCheckpoint(snapshot, 'RUNNING', counters);
           const auditEvent: AuditEventRecord = {
             id: `evt_${Date.now()}_fail`,

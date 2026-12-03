@@ -8,7 +8,7 @@ import {
   classifyGoogleMapsHttpError,
   createUpstreamTimeoutSignal,
   scrubServerSecretText,
-} from './src/server/slotManager';
+} from './src/server/slotManager.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -365,7 +365,7 @@ export async function createApp(
           message: data.error?.message,
           service: 'PLACES_API_NEW',
         });
-        if (cls.pauseQueueImmediately) {
+        if (cls.pauseQueueImmediately || cls.allowFailoverRotation) {
           slotManager.recordSlotError(slotId, cls.category, data.error?.message || cls.userGuidance);
         }
         slotManager.recordLiveServiceOutcome({
@@ -597,7 +597,7 @@ export async function createApp(
           message: data.error?.message,
           service: 'ROUTES_API_V2',
         });
-        if (cls.pauseQueueImmediately) {
+        if (cls.pauseQueueImmediately || cls.allowFailoverRotation) {
           slotManager.recordSlotError(slotId, cls.category, data.error?.message || cls.userGuidance);
         }
         slotManager.recordLiveServiceOutcome({
@@ -805,7 +805,7 @@ export async function createApp(
           message: errObj?.message,
           service: 'ROUTE_MATRIX_V2',
         });
-        if (cls.pauseQueueImmediately) {
+        if (cls.pauseQueueImmediately || cls.allowFailoverRotation) {
           slotManager.recordSlotError(slotId, cls.category, errObj?.message || cls.userGuidance);
         }
         const failover = cls.allowFailoverRotation

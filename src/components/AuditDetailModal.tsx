@@ -1,6 +1,11 @@
 import {useEffect} from 'react';
 import {AlertTriangle, ArrowRight, X} from 'lucide-react';
-import type {ApprovedEmissionFactor, ModeSegmentRole} from '../domain/types';
+import type {
+  ApprovedEmissionFactor,
+  ModeSegmentRole,
+  RouteJobRecord,
+  WorkspaceCheckpoint,
+} from '../domain/types';
 import type {MappedRespondentOutput} from '../exporters/masterExporter';
 import {
   formatConfidenceLabel,
@@ -17,6 +22,8 @@ import {describeModeDecisionLabel} from '../routing/routePolicy';
 
 interface AuditDetailModalProps {
   item: MappedRespondentOutput | null;
+  job?: RouteJobRecord | null;
+  checkpoint?: WorkspaceCheckpoint | null;
   approvedEmissionFactors?: Record<string, ApprovedEmissionFactor>;
   onClose: () => void;
 }
@@ -38,6 +45,8 @@ function segmentRoleToneClass(role?: ModeSegmentRole | null): string {
 
 export function AuditDetailModal({
   item,
+  job,
+  checkpoint,
   approvedEmissionFactors,
   onClose,
 }: AuditDetailModalProps) {
@@ -76,6 +85,10 @@ export function AuditDetailModal({
           segmentIndex: seg.segmentIndex,
           modeLabel: seg.serviceNameObserved || planSeg?.canonicalLabel || seg.rawModeText,
           agencyLabel: seg.agencyNameObserved,
+          lineNameObserved: seg.lineNameObserved,
+          vehicleTypeObserved: seg.vehicleTypeObserved ?? null,
+          departureStopObserved: seg.departureStopObserved ?? null,
+          arrivalStopObserved: seg.arrivalStopObserved ?? null,
           serviceCategory,
           segmentRole: role,
           granularRole,
@@ -85,8 +98,16 @@ export function AuditDetailModal({
           destinationPlaceId: seg.destinationPlaceId || null,
           distanceMeters: seg.distanceMeters,
           serviceVerificationStatus: seg.serviceVerificationStatus,
+          serviceVerificationTier: seg.serviceVerificationTier ?? null,
+          serviceVerificationReason: seg.serviceVerificationReason ?? null,
+          serviceVerificationEvidence: seg.serviceVerificationEvidence ?? [],
+          serviceMissingEvidence: seg.serviceMissingEvidence ?? [],
+          unverifiedCandidateEvidence: seg.unverifiedCandidateEvidence ?? [],
           transferVerificationStatus: seg.transferVerificationStatus,
+          hubVerificationTier: seg.hubVerificationTier ?? null,
+          hubCoordinateSource: seg.hubCoordinateSource ?? null,
           transferHubName: seg.transferHubName,
+          cacheHitSource: seg.cacheHitSource ?? null,
           emissionFactor: seg.emissionFactorKgCo2ePerPkm ?? validFactor,
           status: seg.status,
           errorMessage: seg.errorMessage,
@@ -101,7 +122,11 @@ export function AuditDetailModal({
         return {
           segmentIndex: ps.segmentIndex,
           modeLabel: ps.canonicalLabel,
-          agencyLabel: null,
+          agencyLabel: null as string | null,
+          lineNameObserved: null as string | null,
+          vehicleTypeObserved: null as string | null,
+          departureStopObserved: null as string | null,
+          arrivalStopObserved: null as string | null,
           serviceCategory: ps.serviceCategory,
           segmentRole: ps.segmentRole,
           granularRole: ps.granularRole ?? null,
@@ -119,8 +144,18 @@ export function AuditDetailModal({
           serviceVerificationStatus: ps.requiresServiceVerification
             ? ('SERVICE_UNVERIFIED' as const)
             : ('NOT_APPLICABLE' as const),
+          serviceVerificationTier: null,
+          serviceVerificationReason: null as string | null,
+          serviceVerificationEvidence: [] as string[],
+          serviceMissingEvidence: [] as string[],
+          unverifiedCandidateEvidence: [] as NonNullable<
+            import('../domain/types').RouteSegmentResult['unverifiedCandidateEvidence']
+          >,
           transferVerificationStatus: 'NOT_APPLICABLE' as const,
+          hubVerificationTier: null,
+          hubCoordinateSource: null as string | null,
           transferHubName: null,
+          cacheHitSource: null,
           emissionFactor: validFactor,
           status: 'BELUM_DIHITUNG' as const,
           errorMessage: null,
@@ -137,10 +172,17 @@ export function AuditDetailModal({
     }
     if (result.status === 'TRANSFER_BELUM_TERVERIFIKASI') return 'TRANSFER_BELUM_TERVERIFIKASI';
     if (result.status === 'SERVICE_UNVERIFIED') return 'SERVICE_UNVERIFIED';
-    if (result.status === 'OUTLIER_JARAK') return 'OUTLIER_JARAK (Anomali geodesik)';
+    if (result.status === 'OUTLIER_JARAK') return 'OUTLIER_JARAK (Anomali integritas rute)';
+    if (result.status === 'PARTIAL_RESULT') return 'HASIL_PARSIAL (Segmen tersimpan sebagian)';
+    if (result.status === 'BERHASIL_DENGAN_PROKSI' && result.distanceValidation?.hasAnomalyWarning) {
+      return 'TERVERIFIKASI_DENGAN_PROKSI (WARNING_ANOMALY diagnostik)';
+    }
     if (result.status === 'BERHASIL_DENGAN_PROKSI') return 'TERVERIFIKASI_DENGAN_PROKSI';
     if (result.status === 'SIMULASI_BUKAN_HASIL_VALID') return 'SIMULASI_DRY_RUN (Belum verifikasi live)';
     if (result.distanceValidation && !result.distanceValidation.chainValid) return 'RANTAI_TIDAK_KONTINU';
+    if (result.distanceValidation?.hasAnomalyWarning) {
+      return 'TERVERIFIKASI (WARNING_ANOMALY diagnostik)';
+    }
     return 'TERVERIFIKASI_LAYANAN_DAN_TRANSFER';
   })();
 
@@ -209,7 +251,7 @@ export function AuditDetailModal({
             </div>
           )}
 
-          {/* Outlier / Chain Issue Alert */}
+          {/* Structural Outlier / Chain Issue Alert */}
           {distVal && (distVal.isOutlier || !distVal.chainValid) && (
             <div className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-rose-950">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" />
@@ -220,7 +262,20 @@ export function AuditDetailModal({
             </div>
           )}
 
-          {/* Key Output Summary Grid (includes fields #13, #14, #15) */}
+          {/* Diagnostic Geodesic Detour Warning (route remains COMPLETED_VALID / PROKSI) */}
+          {distVal && !distVal.isOutlier && distVal.hasAnomalyWarning && (
+            <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-amber-950">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">
+                  WARNING_ANOMALY — Indikator Geodesik Diagnostik (Hasil Tetap Valid)
+                </div>
+                <div>{distVal.anomalyWarningReason}</div>
+              </div>
+            </div>
+          )}
+
+          {/* Key Output Summary Grid (includes job/batch state, cache hit source, distance) */}
           <div className="grid grid-cols-2 gap-4 border-b border-slate-100 pb-4 sm:grid-cols-4">
             <div className="min-w-0">
               <div className="text-slate-500">Status Perhitungan &amp; Antrean</div>
@@ -229,6 +284,10 @@ export function AuditDetailModal({
               </div>
               <div className="mt-0.5 font-mono text-[10px] font-medium text-[#1E3A8A]">
                 Antrean: {queueStatus}
+              </div>
+              <div className="mt-0.5 font-mono text-[10px] text-slate-500">
+                Job: {job?.status || '—'} ({job?.checkpointStage || '—'}) · Batch:{' '}
+                {checkpoint?.batchState || 'IDLE'}
               </div>
             </div>
             <div>
@@ -254,7 +313,7 @@ export function AuditDetailModal({
               <div className="text-[10px] text-slate-400">Diagnostik saja (bukan jarak tempuh)</div>
             </div>
             <div>
-              <div className="text-slate-500">Sumber &amp; Layer</div>
+              <div className="text-slate-500">Sumber &amp; Layer Cache</div>
               <div className="mt-0.5 font-mono text-slate-800">{String(outputFields.Sumber_Hasil)}</div>
               {result?.cacheLayerHit && (
                 <div className="font-mono text-[10px] text-slate-500">{result.cacheLayerHit}</div>
@@ -498,6 +557,19 @@ export function AuditDetailModal({
                           {seg.agencyLabel && (
                             <div className="text-[10px] text-slate-500">Operator: {seg.agencyLabel}</div>
                           )}
+                          {seg.lineNameObserved && (
+                            <div className="text-[10px] text-slate-500">Jalur: {seg.lineNameObserved}</div>
+                          )}
+                          {seg.vehicleTypeObserved && (
+                            <div className="font-mono text-[10px] text-slate-500">
+                              Vehicle: {seg.vehicleTypeObserved}
+                            </div>
+                          )}
+                          {seg.cacheHitSource && (
+                            <div className="font-mono text-[10px] text-slate-400">
+                              Cache/Source: {seg.cacheHitSource}
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2 font-medium text-slate-800">
                           <div>{formatGranularRoleLabel(seg.granularRole)}</div>
@@ -509,6 +581,11 @@ export function AuditDetailModal({
                           <div>
                             {seg.originLabel} → {seg.destinationLabel}
                           </div>
+                          {(seg.departureStopObserved || seg.arrivalStopObserved) && (
+                            <div className="text-[10px] text-slate-500">
+                              Stops: {seg.departureStopObserved || '—'} → {seg.arrivalStopObserved || '—'}
+                            </div>
+                          )}
                           {(seg.originPlaceId || seg.destinationPlaceId) && (
                             <div className="font-mono text-[10px] text-slate-400">
                               {seg.originPlaceId || '—'} → {seg.destinationPlaceId || '—'}
@@ -520,7 +597,7 @@ export function AuditDetailModal({
                             ? (seg.distanceMeters / 1000).toFixed(2)
                             : '—'}
                         </td>
-                        <td className="px-3 py-2 text-slate-600">
+                        <td className="space-y-1 px-3 py-2 text-slate-600">
                           <div
                             className={
                               seg.serviceVerificationStatus === 'SERVICE_UNVERIFIED'
@@ -529,7 +606,25 @@ export function AuditDetailModal({
                             }
                           >
                             {formatServiceVerificationLabel(seg.serviceVerificationStatus)}
+                            {seg.serviceVerificationTier && seg.serviceVerificationTier !== 'NOT_APPLICABLE'
+                              ? ` [${seg.serviceVerificationTier}]`
+                              : ''}
                           </div>
+                          {seg.serviceVerificationEvidence.length > 0 && (
+                            <div className="text-[10px] text-emerald-700">
+                              Bukti: {seg.serviceVerificationEvidence.join(', ')}
+                            </div>
+                          )}
+                          {seg.serviceMissingEvidence.length > 0 && (
+                            <div className="text-[10px] text-rose-700">
+                              Bukti kurang: {seg.serviceMissingEvidence.join('; ')}
+                            </div>
+                          )}
+                          {seg.serviceVerificationReason && (
+                            <div className="text-[10px] text-slate-500">
+                              {seg.serviceVerificationReason}
+                            </div>
+                          )}
                           {seg.transferVerificationStatus !== 'NOT_APPLICABLE' && (
                             <div
                               className={
@@ -540,6 +635,27 @@ export function AuditDetailModal({
                             >
                               {formatTransferVerificationLabel(seg.transferVerificationStatus)}
                               {seg.transferHubName ? ` (${seg.transferHubName})` : ''}
+                              {seg.hubVerificationTier && seg.hubVerificationTier !== 'NOT_APPLICABLE'
+                                ? ` [${seg.hubVerificationTier}]`
+                                : ''}
+                            </div>
+                          )}
+                          {seg.hubCoordinateSource && (
+                            <div className="font-mono text-[10px] text-slate-400">
+                              Hub Coord: {seg.hubCoordinateSource}
+                            </div>
+                          )}
+                          {seg.unverifiedCandidateEvidence.length > 0 && (
+                            <div className="rounded border border-rose-200 bg-rose-50/70 p-1.5 text-[10px] text-rose-900">
+                              <div className="font-semibold">Kandidat ditolak (unverified):</div>
+                              {seg.unverifiedCandidateEvidence.slice(0, 3).map((uc, idx) => (
+                                <div key={idx}>
+                                  • {uc.vehicleType || '—'} | {uc.agencyName || 'no-agency'} |{' '}
+                                  {uc.lineName || 'no-line'} ({uc.departureStop || '—'} →{' '}
+                                  {uc.arrivalStop || '—'})
+                                  {uc.missingEvidence?.length ? ` — ${uc.missingEvidence.join('; ')}` : ''}
+                                </div>
+                              ))}
                             </div>
                           )}
                         </td>
@@ -623,17 +739,101 @@ export function AuditDetailModal({
             </section>
           )}
 
-          {/* 5. Validation Notes & Fingerprint */}
+          {/* 4b. Candidate Station / Access Hub Evaluation Table (Multimodal Feeder + Trunk) */}
+          {audit?.evaluatedHubCandidates && audit.evaluatedHubCandidates.length > 0 && (
+            <section className="space-y-2">
+              <h3 className="font-display text-xs font-semibold text-slate-900">
+                Evaluasi Kandidat Stasiun / Halte Akses ({audit.evaluatedHubCandidates.length} simpul)
+              </h3>
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="w-full border-collapse text-left text-[11px]">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                      <th className="px-3 py-2 font-semibold">Simpul / Stasiun</th>
+                      <th className="px-3 py-2 font-semibold">Tier &amp; Sumber Koordinat</th>
+                      <th className="px-3 py-2 text-right font-semibold">Feeder (km)</th>
+                      <th className="px-3 py-2 text-right font-semibold">Trunk (km)</th>
+                      <th className="px-3 py-2 text-right font-semibold">Total (km)</th>
+                      <th className="px-3 py-2 font-semibold">Keputusan</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {audit.evaluatedHubCandidates.map((hc) => (
+                      <tr key={hc.hubId} className={hc.selected ? 'bg-emerald-50/50' : undefined}>
+                        <td className="px-3 py-2 font-medium text-slate-900">
+                          <div>{hc.hubName}</div>
+                          <div className="font-mono text-[10px] text-slate-400">
+                            {hc.lat.toFixed(4)}, {hc.lng.toFixed(4)} · Geodesik{' '}
+                            {(hc.geodesicFromOriginMeters / 1000).toFixed(2)} km
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-slate-600">
+                          <div className="font-mono text-[10px]">{hc.hubVerificationTier}</div>
+                          <div className="text-[10px] text-slate-400">{hc.coordinateSource}</div>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums">
+                          {hc.feederDistanceMeters !== null
+                            ? (hc.feederDistanceMeters / 1000).toFixed(2)
+                            : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums">
+                          {hc.trunkDistanceMeters !== null
+                            ? (hc.trunkDistanceMeters / 1000).toFixed(2)
+                            : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums">
+                          {hc.totalNetworkDistanceMeters !== null
+                            ? (hc.totalNetworkDistanceMeters / 1000).toFixed(2)
+                            : '—'}
+                        </td>
+                        <td className="px-3 py-2">
+                          {hc.selected ? (
+                            <span className="font-semibold text-emerald-700">
+                              DIPILIH ({hc.serviceVerificationTier})
+                            </span>
+                          ) : (
+                            <span className="text-slate-600">
+                              {hc.rejectionReason || `Tidak dipilih (${hc.serviceVerificationTier})`}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* 5. Validation Notes, Reprocess History & Fingerprint */}
           <div className="rounded-lg bg-slate-50 p-3.5 text-[11px] text-slate-600">
             <div className="font-mono text-slate-500">
               Route Fingerprint: {row.routeFingerprint}
               {result?.calculatedAt ? ` · Dihitung: ${result.calculatedAt}` : ''}
               {result?.expiresAt ? ` · Berlaku Cache s.d.: ${result.expiresAt.slice(0, 10)}` : ''}
             </div>
+            {job?.lastErrorMessage && (
+              <p className="mt-1.5 text-rose-700">
+                Pesan Job Terakhir: {job.lastErrorMessage}
+              </p>
+            )}
             {String(outputFields.Catatan_Validasi) && (
               <p className="mt-1.5 leading-relaxed text-slate-700">
                 {String(outputFields.Catatan_Validasi)}
               </p>
+            )}
+            {result?.reprocessHistory && result.reprocessHistory.length > 0 && (
+              <div className="mt-2 border-t border-slate-200 pt-2">
+                <div className="font-semibold text-slate-800">Riwayat Reprocess Transit:</div>
+                <ul className="mt-1 space-y-0.5 text-[10px] text-slate-600">
+                  {result.reprocessHistory.map((rh, idx) => (
+                    <li key={idx}>
+                      • [{rh.reprocessedAt}] {rh.action}: dari <code>{rh.previousStatus}</code> —{' '}
+                      {rh.previousReason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </div>
         </div>

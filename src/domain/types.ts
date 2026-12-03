@@ -7,10 +7,10 @@
 
 export const APP_NAME = 'Trisakti Route Lab — Master Distance Calculator';
 export const POLICY_VERSION = 'v3.1-respondent-first-distance-second';
-export const ALGORITHM_VERSION = 'v3.1.0';
+export const ALGORITHM_VERSION = 'v3.2.0';
 export const PROVIDER_SCHEMA_VERSION = 'gmp-routes-v2-places-v1';
-export const CACHE_SCHEMA_VERSION = 'cache-v3.1';
-export const TRANSIT_REGISTRY_VERSION = 'jabodetabek-transit-2026-12-02';
+export const CACHE_SCHEMA_VERSION = 'cache-v3.2';
+export const TRANSIT_REGISTRY_VERSION = 'jabodetabek-transit-2026-12-02-ragnar';
 export const DEFAULT_CACHE_TTL_DAYS = 30; // Google Maps Platform 30-day caching compliance limit
 
 // ============================================================================
@@ -149,7 +149,7 @@ export interface ApiSlotsSummaryResponse {
   secretManager: SecretManagerHealthView;
   failoverPolicy: {
     safeFailoverEnabled: boolean;
-    forbidRotationForQuotaOrBilling: true;
+    forbidRotationForQuotaOrBilling: boolean;
     nextEligibleStandbySlotId: ApiSlotId | null;
     policyNote: string;
   };
@@ -312,10 +312,14 @@ export type ModeGranularRole =
   | 'UNVERIFIED_ROLE';
 
 export type RespondentQueueStatus =
+  | 'MODE_CLASSIFIED'
+  | 'ROUTE_READY'
   | 'CLASSIFIED_READY'
   | 'QUEUED'
   | 'PROCESSING'
   | 'COMPLETED_VALID'
+  | 'COMPLETED_PROXY_ESTIMATE'
+  | 'PARTIAL_RESULT'
   | 'REVIEW_REQUIRED'
   | 'FAILED_RETRYABLE'
   | 'FAILED_FINAL'
@@ -505,6 +509,7 @@ export type OutputCalculationStatus =
   | 'TRANSFER_BELUM_TERVERIFIKASI'
   | 'OUTLIER_JARAK'
   | 'SIMULASI_BUKAN_HASIL_VALID'
+  | 'PARTIAL_RESULT'
   | 'INCOMPLETE'
   | 'GAGAL_API'
   | 'GAGAL'
@@ -526,8 +531,44 @@ export interface DistanceValidationAudit {
   isShorterThanGeodesic: boolean;
   isOutlier: boolean;
   outlierReason: string | null;
+  hasAnomalyWarning?: boolean;
+  anomalyWarningFlag?: 'WARNING_ANOMALY' | null;
+  anomalyWarningReason?: string | null;
   chainValid: boolean;
   chainIssue: string | null;
+}
+
+export type ServiceVerificationTier =
+  | 'VERIFIED_OPERATOR'
+  | 'VERIFIED_LINE'
+  | 'VERIFIED_STATION_CORRIDOR'
+  | 'INFERRED_SERVICE'
+  | 'SERVICE_UNVERIFIED'
+  | 'NOT_APPLICABLE';
+
+export type HubVerificationTier =
+  | 'REGISTRY_CANDIDATE'
+  | 'VERIFIED_REGISTRY_HUB'
+  | 'VERIFIED_PROVIDER_ROUTE'
+  | 'TRANSFER_UNVERIFIED'
+  | 'NOT_APPLICABLE';
+
+export interface EvaluatedHubCandidateRecord {
+  hubId: string;
+  hubName: string;
+  lat: number;
+  lng: number;
+  coordinateSource: string;
+  hubVerificationTier: HubVerificationTier;
+  geodesicFromOriginMeters: number;
+  feederDistanceMeters: number | null;
+  trunkDistanceMeters: number | null;
+  totalNetworkDistanceMeters: number | null;
+  serviceVerified: boolean;
+  serviceVerificationTier: ServiceVerificationTier;
+  transferVerified: boolean;
+  selected: boolean;
+  rejectionReason: string | null;
 }
 
 export interface RouteSegmentResult {
@@ -541,6 +582,9 @@ export interface RouteSegmentResult {
   serviceNameObserved: string | null;
   agencyNameObserved: string | null;
   lineNameObserved: string | null;
+  vehicleTypeObserved?: string | null;
+  departureStopObserved?: string | null;
+  arrivalStopObserved?: string | null;
   originLabel: string;
   originPlaceId?: string | null;
   originLat?: number | null;
@@ -555,13 +599,45 @@ export interface RouteSegmentResult {
   durationSeconds: number | null;
   source: ResultSourceType;
   serviceVerificationStatus: 'VERIFIED' | 'SERVICE_UNVERIFIED' | 'NOT_APPLICABLE';
+  serviceVerificationTier?: ServiceVerificationTier;
+  serviceVerificationReason?: string | null;
+  serviceVerificationEvidence?: string[];
+  serviceMissingEvidence?: string[];
   transferVerificationStatus: 'VERIFIED_TRANSFER' | 'TRANSFER_BELUM_TERVERIFIKASI' | 'NOT_APPLICABLE';
+  hubVerificationTier?: HubVerificationTier;
+  hubCoordinateSource?: string | null;
   transferHubName: string | null;
   transferNote: string | null;
+  cacheHitSource?: 'SEGMENT_CACHE' | 'SEED_CACHE' | 'INDEXEDDB_RESULT' | 'GOOGLE_MAPS_LIVE' | 'DRY_RUN_MOCK' | null;
+  unverifiedCandidateEvidence?: Array<{
+    vehicleType?: string | null;
+    agencyName?: string | null;
+    lineName?: string | null;
+    departureStop?: string | null;
+    arrivalStop?: string | null;
+    distanceMeters?: number | null;
+    missingEvidence?: string[];
+  }>;
   emissionFactorKgCo2ePerPkm?: number | null;
   emissionKgCo2e?: number | null;
   status: 'COMPLETED' | 'INCOMPLETE' | 'FAILED';
   errorMessage: string | null;
+}
+
+export interface SegmentCacheEntry {
+  segmentFingerprint: string;
+  originKey: string;
+  destinationKey: string;
+  canonicalModeId: CanonicalModeId;
+  serviceId: string | null;
+  departureProfileKey: string;
+  algorithmVersion: string;
+  transitRegistryVersion: string;
+  source: 'GOOGLE_MAPS_LIVE' | 'CACHE_GOOGLE_MAPS';
+  calculatedAt: string;
+  expiresAt: string;
+  segment: RouteSegmentResult;
+  candidateObservedSteps?: RouteCandidateInput['observedSteps'];
 }
 
 export interface RouteCandidateInput {
@@ -583,13 +659,16 @@ export interface RouteCandidateInput {
     distanceMeters: number | null;
   }>;
   segments?: RouteSegmentResult[];
+  evaluatedHubCandidates?: EvaluatedHubCandidateRecord[];
 }
 
 export interface EvaluatedCandidateRecord {
   candidateId: string;
   compliant: boolean;
   serviceVerified: boolean;
+  serviceVerificationTier?: ServiceVerificationTier;
   transfersVerified: boolean;
+  hubVerificationTier?: HubVerificationTier;
   totalDistanceMeters: number | null;
   walkingDistanceMeters: number | null;
   transferCount: number;
@@ -605,6 +684,7 @@ export interface CandidateSelectionAudit {
   proxyNarrative: string | null;
   singleCandidateDisclaimer: string | null;
   evaluatedCandidates: EvaluatedCandidateRecord[];
+  evaluatedHubCandidates?: EvaluatedHubCandidateRecord[];
 }
 
 export interface RouteGroupResult {
@@ -612,7 +692,7 @@ export interface RouteGroupResult {
   routeFingerprint: string;
   status: OutputCalculationStatus;
   source: ResultSourceType;
-  cacheLayerHit?: 'LAYER_1_SEED_JSON' | 'LAYER_2_INDEXEDDB' | 'LAYER_3_PLACE_CACHE' | 'LAYER_4_GOOGLE_MAPS_LIVE' | 'DRY_RUN_SIMULATION';
+  cacheLayerHit?: 'LAYER_1_SEED_JSON' | 'LAYER_2_INDEXEDDB' | 'LAYER_3_PLACE_CACHE' | 'LAYER_4_GOOGLE_MAPS_LIVE' | 'SEGMENT_CACHE' | 'DRY_RUN_SIMULATION';
   resolvedOrigin: CanonicalPlace | null;
   destination: CanonicalPlace;
   totalDistanceMeters: number | null;
@@ -635,6 +715,12 @@ export interface RouteGroupResult {
   departureProfileKey: string;
   humanReason: string;
   notes: string[];
+  reprocessHistory?: Array<{
+    reprocessedAt: string;
+    previousStatus: OutputCalculationStatus;
+    previousReason: string;
+    action: string;
+  }>;
 }
 
 // ============================================================================
@@ -644,6 +730,7 @@ export interface RouteGroupResult {
 export type RouteJobStatus =
   | 'PENDING'
   | 'READY'
+  | 'QUEUED'
   | 'PLACE_RESOLVED'
   | 'ROUTE_REQUESTED'
   | 'SEGMENT_COMPLETED'
@@ -855,6 +942,8 @@ export interface NonSecretAppSettings {
   departureProfile: DepartureTimeProfile;
   maxConcurrency: number;
   exportAnonymizedCopy: boolean;
+  /** Optional explicit user toggle to auto-start batch execution after import (defaults to false; zero silent API calls on load) */
+  autoRunAfterImport?: boolean;
   activeSlotId: ApiSlotId;
   providerProjectScopeLabel: string;
   providerConnectionVersion: number;
@@ -869,6 +958,8 @@ export interface PersistedWorkspaceSnapshot {
   jobs: Record<string, RouteJobRecord>;
   results: Record<string, RouteGroupResult>;
   placeResolutions: Record<string, CanonicalPlace>;
+  /** Persistent Segment-Level Cache keyed by deterministic buildSegmentFingerprint (never holds DRY_RUN_MOCK) */
+  segmentCache?: Record<string, SegmentCacheEntry>;
   historicalReferences: Record<
     string,
     {rawKey: string; distanceMeters: number | null; sourceFile: string; note: string}

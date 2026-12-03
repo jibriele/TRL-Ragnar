@@ -3,12 +3,14 @@ import {
   BatchJobRunner,
   buildPreflightSummary,
   buildStopReasonDiagnostics,
+  computeDashboardProgressSummary,
   computeRespondentCheckpointCursor,
   computeRespondentQueueCounts,
   initializeJobsForGroups,
   isOfficialValidStatus,
   isResumableJobStatus,
   rebuildQueueAndCheckpoint,
+  reprocessHeldTransitRoutes,
   switchProviderConnection,
   validateAndImportLegacyCacheJson,
 } from './automation/jobScheduler';
@@ -91,6 +93,7 @@ export function App() {
   const runnerRef = useRef<BatchJobRunner | null>(null);
   const snapshotRef = useRef<PersistedWorkspaceSnapshot>(snapshot);
   snapshotRef.current = snapshot;
+  const startBatchRef = useRef<(useDryRun: boolean) => Promise<void>>(async () => {});
 
   const proxyGateway = useMemo(() => new ServerProxyMapsGateway(), []);
 
@@ -235,20 +238,31 @@ export function App() {
         );
 
         await persistAndSet(next);
-        setActiveStage('upload');
         const queuedCount =
           (next.checkpoint?.queueCounts?.QUEUED || 0) +
+          (next.checkpoint?.queueCounts?.ROUTE_READY || 0) +
+          (next.checkpoint?.queueCounts?.MODE_CLASSIFIED || 0) +
           (next.checkpoint?.queueCounts?.CLASSIFIED_READY || 0);
-        setStatusNotice(
-          `File "${fileName}" berhasil dimuat (${grouped.rows.length} baris, ${grouped.routeGroups.length} grup rute unik, ${queuedCount} responden masuk antrean otomatis, 0 API call).`
-        );
+
+        if (next.settings.autoRunAfterImport === true && providerHealth?.proxyConfigured && queuedCount > 0) {
+          setActiveStage('calculate');
+          setStatusNotice(
+            `File "${fileName}" dimuat (${queuedCount} responden masuk antrean) dan Auto-Run Setelah Import aktif — memulai perhitungan LIVE...`
+          );
+          void startBatchRef.current(false);
+        } else {
+          setActiveStage('upload');
+          setStatusNotice(
+            `File "${fileName}" berhasil dimuat (${grouped.rows.length} baris, ${grouped.routeGroups.length} grup rute unik, ${queuedCount} responden masuk antrean otomatis, 0 API call).`
+          );
+        }
       } catch (err) {
         setImportError(err instanceof Error ? err.message : 'Gagal memproses file master.');
       } finally {
         setIsLoadingFile(false);
       }
     },
-    [persistAndSet, seedCache]
+    [persistAndSet, seedCache, providerHealth]
   );
 
   const handleFileSelected = useCallback(
@@ -516,7 +530,7 @@ export function App() {
       setSlotsSummary(res.summary);
       setStatusNotice(
         enabled
-          ? 'Failover aman diaktifkan (hanya untuk error kunci/konfigurasi pada project berbeda; dilarang untuk kuota/billing).'
+          ? 'Failover aman diaktifkan (otomatis berpindah ke slot project berbeda yang terverifikasi saat QUOTA_EXCEEDED, RATE_LIMITED, atau error kunci/konfigurasi; dilarang untuk billing/invalid request).'
           : 'Failover aman dinonaktifkan (pergantian slot sepenuhnya manual).'
       );
     },
@@ -688,11 +702,15 @@ export function App() {
                 probeRes.placesProbe.state !== 'OK' ? 'PLACES_API_NEW' : 'ROUTES_API_V2';
               const failedCode = (failedProbe.errorCode || probeRes.slot.lastErrorCategory || 'SERVICE_UNVERIFIED') as ProviderErrorCategory;
 
-              // Strictly allow safe failover ONLY for auth/config/enablement errors on configured standby project
-              // NEVER failover to bypass QUOTA_EXCEEDED, BILLING_DISABLED, or RATE_LIMITED!
+              // Allow safe failover across distinct verified GCP projects for quota/rate-limit/key/config errors.
+              // Strictly forbid failover on BILLING_DISABLED / INVALID_REQUEST!
               const failoverEligible =
                 probeRes.summary.failoverPolicy.safeFailoverEnabled &&
-                (failedCode === 'KEY_INVALID' ||
+                (failedCode === 'QUOTA_EXCEEDED' ||
+                  failedCode === 'QUOTA' ||
+                  failedCode === 'RATE_LIMITED' ||
+                  failedCode === 'RATE_LIMIT' ||
+                  failedCode === 'KEY_INVALID' ||
                   failedCode === 'AUTHENTICATION' ||
                   failedCode === 'API_NOT_ENABLED' ||
                   failedCode === 'PERMISSION' ||
@@ -871,6 +889,25 @@ export function App() {
     [isBatchRunning, providerHealth, slotsSummary, proxyGateway, seedCache, refreshServerState, persistAndSet]
   );
 
+  startBatchRef.current = handleStartBatch;
+
+  const handleReprocessHeldTransitRoutes = useCallback(async () => {
+    if (isBatchRunning) return;
+    const current = snapshotRef.current;
+    if (!current.metadata || current.routeGroups.length === 0) return;
+    const recovered = reprocessHeldTransitRoutes(current, seedCache);
+    await persistAndSet(recovered.snapshot);
+    if (recovered.unlockedGroupCount > 0) {
+      setStatusNotice(
+        `${recovered.unlockedRespondentCount} responden (${recovered.unlockedGroupCount} grup rute transit tertahan) dibuka ulang ke QUEUED dengan riwayat & segmen parsial tetap aman (0 API call). Klik LANJUTKAN PERHITUNGAN untuk memproses.`
+      );
+    } else {
+      setStatusNotice(
+        'Tidak ada rute transit tertahan (SERVICE_UNVERIFIED / TRANSFER_UNVERIFIED) yang memenuhi syarat untuk dibuka ulang.'
+      );
+    }
+  }, [isBatchRunning, seedCache, persistAndSet]);
+
   const handlePauseBatch = useCallback(() => {
     runnerRef.current?.requestPause(
       'Dijeda oleh pengguna. Hasil yang sudah selesai tetap tersimpan di IndexedDB.'
@@ -1015,16 +1052,27 @@ export function App() {
         setExportLicensePolicy(portableImportPreview.exportLicensePolicy);
         setPortableImportPreview(null);
         setActiveStage('calculate');
-        setStatusNotice(
-          `Paket Lanjutan "${portableImportPreview.fileName}" berhasil diimpor (${applied.mergedCount} responden): ${applied.skippedCompletedValid} hasil valid dilewati, ${applied.queuedForCalculation} masuk antrean lanjutan. Atur API key jika diperlukan lalu tekan HITUNG YANG BELUM SELESAI.`
-        );
+        if (
+          applied.snapshot.settings.autoRunAfterImport === true &&
+          providerHealth?.proxyConfigured &&
+          applied.queuedForCalculation > 0
+        ) {
+          setStatusNotice(
+            `Paket Lanjutan "${portableImportPreview.fileName}" berhasil diimpor (${applied.skippedCompletedValid} valid dilewati, ${applied.queuedForCalculation} masuk antrean) dan Auto-Run aktif — memulai perhitungan LIVE...`
+          );
+          void startBatchRef.current(false);
+        } else {
+          setStatusNotice(
+            `Paket Lanjutan "${portableImportPreview.fileName}" berhasil diimpor (${applied.mergedCount} responden): ${applied.skippedCompletedValid} hasil valid dilewati, ${applied.queuedForCalculation} masuk antrean lanjutan. Atur API key jika diperlukan lalu tekan LANJUTKAN PERHITUNGAN.`
+          );
+        }
       } catch (err) {
         setStatusNotice(
           err instanceof Error ? err.message : 'Gagal menerapkan import Paket Lanjutan.'
         );
       }
     },
-    [portableImportPreview, persistAndSet]
+    [portableImportPreview, persistAndSet, providerHealth]
   );
 
   const handleResetWorkspace = useCallback(async () => {
@@ -1045,6 +1093,10 @@ export function App() {
   const portableSummary = useMemo(
     () => computePortableStatusSummary(snapshot, exportLicensePolicy),
     [snapshot, exportLicensePolicy]
+  );
+  const dashboardSummary = useMemo(
+    () => computeDashboardProgressSummary(snapshot),
+    [snapshot]
   );
   const hasDataset = Boolean(snapshot.metadata && snapshot.rows.length > 0);
   const hasAnyResult = Object.keys(snapshot.results).length > 0;
@@ -1099,6 +1151,7 @@ export function App() {
           <CalculateStage
             preflight={preflight}
             portableSummary={portableSummary}
+            dashboardSummary={dashboardSummary}
             checkpoint={snapshot.checkpoint}
             settings={snapshot.settings}
             providerHealth={providerHealth}
@@ -1109,6 +1162,7 @@ export function App() {
             exportLicensePolicy={exportLicensePolicy}
             onChangeExportLicensePolicy={setExportLicensePolicy}
             onStartBatch={handleStartBatch}
+            onReprocessHeldTransitRoutes={() => void handleReprocessHeldTransitRoutes()}
             onPauseBatch={handlePauseBatch}
             onCancelBatch={handleCancelBatch}
             onTestActiveSlot={() =>
@@ -1141,6 +1195,8 @@ export function App() {
 
       <AuditDetailModal
         item={inspectedRow}
+        job={inspectedRow ? snapshot.jobs[inspectedRow.row.routeGroupId] || null : null}
+        checkpoint={snapshot.checkpoint}
         approvedEmissionFactors={snapshot.approvedEmissionFactors}
         onClose={() => setInspectedRow(null)}
       />

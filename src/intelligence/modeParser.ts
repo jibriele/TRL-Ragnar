@@ -951,9 +951,24 @@ export function formatConfidenceLabel(conf?: ConfidenceLevel | null): string {
 }
 
 export function formatServiceVerificationLabel(
-  status: 'VERIFIED' | 'SERVICE_UNVERIFIED' | 'NOT_APPLICABLE'
+  status:
+    | 'VERIFIED'
+    | 'VERIFIED_OPERATOR'
+    | 'VERIFIED_LINE'
+    | 'VERIFIED_STATION_CORRIDOR'
+    | 'INFERRED_SERVICE'
+    | 'SERVICE_UNVERIFIED'
+    | 'NOT_APPLICABLE'
 ): string {
   switch (status) {
+    case 'VERIFIED_OPERATOR':
+      return 'Terverifikasi Operator (VERIFIED_OPERATOR)';
+    case 'VERIFIED_LINE':
+      return 'Terverifikasi Jalur (VERIFIED_LINE)';
+    case 'VERIFIED_STATION_CORRIDOR':
+      return 'Terverifikasi Koridor Stasiun (VERIFIED_STATION_CORRIDOR)';
+    case 'INFERRED_SERVICE':
+      return 'Layanan Terinferensi (INFERRED_SERVICE)';
     case 'VERIFIED':
       return 'Layanan Terverifikasi';
     case 'SERVICE_UNVERIFIED':
@@ -964,11 +979,25 @@ export function formatServiceVerificationLabel(
 }
 
 export function formatTransferVerificationLabel(
-  status: 'VERIFIED_TRANSFER' | 'TRANSFER_BELUM_TERVERIFIKASI' | 'NOT_APPLICABLE'
+  status:
+    | 'VERIFIED_TRANSFER'
+    | 'VERIFIED_REGISTRY_HUB'
+    | 'VERIFIED_PROVIDER_ROUTE'
+    | 'REGISTRY_CANDIDATE'
+    | 'TRANSFER_UNVERIFIED'
+    | 'TRANSFER_BELUM_TERVERIFIKASI'
+    | 'NOT_APPLICABLE'
 ): string {
   switch (status) {
+    case 'VERIFIED_PROVIDER_ROUTE':
+      return 'Simpul Terverifikasi Provider (VERIFIED_PROVIDER_ROUTE)';
+    case 'VERIFIED_REGISTRY_HUB':
+      return 'Simpul Terverifikasi Registri (VERIFIED_REGISTRY_HUB)';
+    case 'REGISTRY_CANDIDATE':
+      return 'Kandidat Simpul Registri (REGISTRY_CANDIDATE)';
     case 'VERIFIED_TRANSFER':
       return 'Simpul Transfer Terverifikasi';
+    case 'TRANSFER_UNVERIFIED':
     case 'TRANSFER_BELUM_TERVERIFIKASI':
       return 'Simpul Transfer Belum Terverifikasi';
     case 'NOT_APPLICABLE':

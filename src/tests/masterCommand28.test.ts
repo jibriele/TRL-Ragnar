@@ -189,21 +189,42 @@ test('MC-08: Detects same-project quota warning when multiple configured slots s
   assert.ok(summary.slots[1].sameProjectGroupWarning?.includes('berbagi kuota'));
 });
 
-test('MC-09: Strictly forbids automatic key rotation on QUOTA_EXCEEDED, BILLING_DISABLED, and RATE_LIMITED', async () => {
+test('MC-09: Allows cross-project failover on QUOTA_EXCEEDED/RATE_LIMITED when standby verified, while strictly forbidding BILLING_DISABLED and INVALID_REQUEST', async () => {
   const mgr = new BackendSlotManager({
     env: {
       GOOGLE_MAPS_API_KEY_SLOT_01: 'AIza' + 'SyTestFakeSlot1Key0000000000001111',
       GOOGLE_MAPS_API_KEY_SLOT_02: 'AIza' + 'SyTestFakeSlot2Key0000000000002222',
     },
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          places: [
+            {
+              id: 'p1',
+              displayName: {text: 'Trisakti'},
+              formattedAddress: 'Jakarta Barat',
+              location: {latitude: -6.1679, longitude: 106.7901},
+            },
+          ],
+          routes: [{distanceMeters: 4500, duration: '600s', legs: []}],
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}}
+      )) as typeof fetch,
   });
-  assert.equal(mgr.isAutoRotationAllowedForError('QUOTA_EXCEEDED'), false);
-  assert.equal(mgr.isAutoRotationAllowedForError('BILLING_DISABLED'), false);
-  assert.equal(mgr.isAutoRotationAllowedForError('RATE_LIMITED'), false);
-  assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_01', 'QUOTA_EXCEEDED').allowed, false);
-  assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_01', 'BILLING_DISABLED').allowed, false);
-  assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_01', 'RATE_LIMITED').allowed, false);
+  mgr.updateSlotMetadata('SLOT_01', {projectLabel: 'proj-alpha'});
+  mgr.updateSlotMetadata('SLOT_02', {projectLabel: 'proj-beta'});
+  await mgr.testSlotConnection('SLOT_02');
 
-  // BatchJobRunner pauses on RATE_LIMITED after retries without changing activeSlotId!
+  assert.equal(mgr.isAutoRotationAllowedForError('QUOTA_EXCEEDED'), true);
+  assert.equal(mgr.isAutoRotationAllowedForError('RATE_LIMITED'), true);
+  assert.equal(mgr.isAutoRotationAllowedForError('BILLING_DISABLED'), false);
+  assert.equal(mgr.isAutoRotationAllowedForError('INVALID_REQUEST'), false);
+  assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_01', 'QUOTA_EXCEEDED').allowed, true);
+  assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_01', 'RATE_LIMITED').allowed, true);
+  assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_01', 'BILLING_DISABLED').allowed, false);
+  assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_01', 'INVALID_REQUEST').allowed, false);
+
+  // BatchJobRunner pauses on RATE_LIMITED after retries when no backend failover slot is returned
   const csv = 'ID_Master,Lokasi_Asal_Mentah,Kecamatan,Kota,Moda_Detail_Pergi_1\nR1,Jl. Margonda No 10,Beji,Kota Depok,Sepeda Motor\n';
   const snap = buildSnapshotFromCsv(csv);
   const gw = new MockMapsGateway({
@@ -587,8 +608,9 @@ test('MC-20: M-004 (Tegal Alur Kalideres Jakarta Barat) preserves Kelurahan prec
     segments: [],
     isMultimodal: false,
   });
-  assert.equal(outlierAudit.isOutlier, true);
-  assert.ok(outlierAudit.outlierReason?.includes('OUTLIER_JARAK'));
+  assert.equal(outlierAudit.isOutlier, false);
+  assert.equal(outlierAudit.hasAnomalyWarning, true);
+  assert.equal(outlierAudit.anomalyWarningFlag, 'WARNING_ANOMALY');
 });
 
 test('MC-21: M-016 (Bekasi Timur, TransJakarta -> Mikrotrans -> Ojek Online) NEVER loops to Kampus Trisakti and halts as TRANSFER_BELUM_TERVERIFIKASI', async () => {
@@ -680,7 +702,7 @@ test('MC-22: Duplicate leg-1 summary column (`Moda_Pergi_1_Dipakai`) does NOT du
   assert.equal(parsed.rows[0].modePlan.segments[0].canonicalModeId, 'TRANSJAKARTA');
 });
 
-test('MC-23: Geodesic OUTLIER_JARAK holds anomalous distance without auto-shortening', async () => {
+test('MC-23: High geodesic detour ratio on valid Google Maps route preserves exact distance with WARNING_ANOMALY instead of OUTLIER_JARAK rejection', async () => {
   const csv = 'ID_Master,Lokasi_Asal_Mentah,Kecamatan,Kota,Moda_Detail_Pergi_1\nO1,Jl. Grogol No 1,Grogol Petamburan,Jakarta Barat,Mobil Pribadi\n';
   const snap = buildSnapshotFromCsv(csv);
   const outlierGw: RouteProviderGateway = {
@@ -703,9 +725,9 @@ test('MC-23: Geodesic OUTLIER_JARAK holds anomalous distance without auto-shorte
     computeRoutes: async () => ({
       candidates: [
         {
-          candidateId: 'cand_absurd_outlier',
+          candidateId: 'cand_high_detour_valid',
           providerTravelMode: 'DRIVE',
-          totalDistanceMeters: 52000, // 52 km for a 0.8 km straight-line trip!
+          totalDistanceMeters: 52000,
           transitDistanceMeters: 0,
           walkingDistanceMeters: 0,
           durationSeconds: 3600,
@@ -725,9 +747,12 @@ test('MC-23: Geodesic OUTLIER_JARAK holds anomalous distance without auto-shorte
     repository: new InMemoryWorkspaceRepository(snap),
   });
   const res = out.results[out.rows[0].routeFingerprint];
-  assert.equal(res.status, 'OUTLIER_JARAK');
-  assert.equal(res.totalDistanceMeters, null); // Held — never auto-shortened!
-  assert.equal(res.expiresAt, null);
+  assert.equal(res.status, 'BERHASIL_GOOGLE_MAPS');
+  assert.equal(res.totalDistanceMeters, 52000);
+  assert.equal(res.distanceValidation?.isOutlier, false);
+  assert.equal(res.distanceValidation?.hasAnomalyWarning, true);
+  assert.equal(res.distanceValidation?.anomalyWarningFlag, 'WARNING_ANOMALY');
+  assert.ok(res.expiresAt);
 });
 
 test('MC-24: Unverified generic transit evidence emits SERVICE_UNVERIFIED without faking TransJakarta', () => {

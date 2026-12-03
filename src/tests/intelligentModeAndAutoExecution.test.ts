@@ -454,7 +454,7 @@ test('BAGIAN 6 Queue Rebuilder fixes "Tidak ada antrean" when eligible rows exis
     result: null,
     job: null,
   });
-  assert.equal(preOut.queueStatus, 'CLASSIFIED_READY');
+  assert.equal(preOut.queueStatus, 'ROUTE_READY');
 
   // Rebuild queue & checkpoint automatically promotes Q-001 to QUEUED and sets nextPendingRespondentId
   const fixedSnap = rebuildQueueAndCheckpoint(brokenSnap);
@@ -565,8 +565,10 @@ test('Real 793-respondent Trisakti CSV auto-queues remaining rows, preserves 345
   });
 
   const qCounts = initial.checkpoint!.queueCounts!;
-  assert.ok(qCounts.COMPLETED_VALID >= 345, 'Pre-existing valid respondents must be preserved');
+  const initialOfficialCompleted = qCounts.COMPLETED_VALID + qCounts.COMPLETED_PROXY_ESTIMATE;
+  assert.ok(initialOfficialCompleted >= 345, 'Pre-existing valid respondents must be preserved');
   assert.equal(qCounts.CLASSIFIED_READY, 0, 'No eligible row may remain stuck outside QUEUED');
+  assert.equal(qCounts.ROUTE_READY, 0, 'All eligible rows must auto-enter QUEUED');
   assert.ok(qCounts.QUEUED > 0, 'Remaining eligible rows must auto-enter QUEUED');
   assert.ok(initial.checkpoint!.pendingJobs > 0);
   assert.ok(initial.checkpoint!.nextPendingRespondentId);
@@ -595,9 +597,13 @@ test('Real 793-respondent Trisakti CSV auto-queues remaining rows, preserves 345
   assert.equal(finalSnap.checkpoint?.batchState, 'COMPLETED');
   assert.equal(finalSnap.checkpoint?.pendingJobs, 0);
   assert.equal(finalSnap.checkpoint?.queueCounts?.QUEUED, 0);
+  assert.equal(finalSnap.checkpoint?.queueCounts?.ROUTE_READY, 0);
   assert.equal(finalSnap.checkpoint?.queueCounts?.CLASSIFIED_READY, 0);
+  const finalOfficialCompleted =
+    (finalSnap.checkpoint?.queueCounts?.COMPLETED_VALID || 0) +
+    (finalSnap.checkpoint?.queueCounts?.COMPLETED_PROXY_ESTIMATE || 0);
   assert.ok(
-    (finalSnap.checkpoint?.queueCounts?.COMPLETED_VALID || 0) > qCounts.COMPLETED_VALID,
-    'Previously queued respondents should advance to COMPLETED_VALID in a single automatic run'
+    finalOfficialCompleted > initialOfficialCompleted,
+    'Previously queued respondents should advance to COMPLETED_VALID / COMPLETED_PROXY_ESTIMATE in a single automatic run'
   );
 });

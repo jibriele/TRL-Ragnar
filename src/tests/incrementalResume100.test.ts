@@ -618,13 +618,16 @@ test('IR-05: Worker restart & API slot verification (Places + Routes must both p
   mgr.setSafeFailoverEnabled(true);
   assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_05', 'API_NOT_ENABLED').allowed, false);
 
-  // Verify SLOT_06 (both Places & Routes OK) -> now eligible for config/auth failover,
-  // while QUOTA_EXCEEDED & BILLING_DISABLED are strictly blocked!
+  // Verify SLOT_06 (both Places & Routes OK) -> eligible for QUOTA_EXCEEDED & config/auth failover,
+  // while BILLING_DISABLED & INVALID_REQUEST remain strictly blocked!
   const probeS6 = await mgr.testSlotConnection('SLOT_06');
   assert.equal(probeS6.placesProbe.state, 'OK');
   assert.equal(probeS6.routesProbe.state, 'OK');
-  assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_05', 'QUOTA_EXCEEDED').allowed, false);
+  const eligibleQuota = mgr.findEligibleStandbySlotForFailover('SLOT_05', 'QUOTA_EXCEEDED');
+  assert.equal(eligibleQuota.allowed, true);
+  assert.equal(eligibleQuota.standbySlot?.slotId, 'SLOT_06');
   assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_05', 'BILLING_DISABLED').allowed, false);
+  assert.equal(mgr.findEligibleStandbySlotForFailover('SLOT_05', 'INVALID_REQUEST').allowed, false);
   const eligibleApiDisabled = mgr.findEligibleStandbySlotForFailover('SLOT_05', 'API_NOT_ENABLED');
   assert.equal(eligibleApiDisabled.allowed, true);
   assert.equal(eligibleApiDisabled.standbySlot?.slotId, 'SLOT_06');

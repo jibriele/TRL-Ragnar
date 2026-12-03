@@ -137,7 +137,7 @@ export function resolveRowExportOutput(params: {
   // CRITICAL (MASTER COMMAND §8, §14, §15):
   // NEVER populate official distance cells for SIMULASI_BUKAN_HASIL_VALID, DRY_RUN_MOCK,
   // OUTLIER_JARAK, PERLU_REVIEW, DILEWATI, SERVICE_UNVERIFIED, TRANSFER_BELUM_TERVERIFIKASI,
-  // INCOMPLETE, MODE_TIDAK_TERSEDIA, GAGAL_API, or BELUM_DIPROSES!
+  // PARTIAL_RESULT, INCOMPLETE, MODE_TIDAK_TERSEDIA, GAGAL_API, or BELUM_DIPROSES!
   const hasValidNetworkDistance =
     isOfficialValidStatus(status) &&
     result !== null &&
@@ -190,6 +190,13 @@ export function resolveRowExportOutput(params: {
       : '';
     validationNotes.push(`Pembanding geodesik: ${slKm} km${ratio} [diagnostik saja].`);
   }
+  if (
+    result?.distanceValidation?.hasAnomalyWarning &&
+    result.distanceValidation.anomalyWarningReason &&
+    !validationNotes.includes(result.distanceValidation.anomalyWarningReason)
+  ) {
+    validationNotes.push(result.distanceValidation.anomalyWarningReason);
+  }
   if (result?.notes?.length) {
     for (const n of result.notes) {
       if (!validationNotes.includes(n)) validationNotes.push(n);
@@ -208,11 +215,16 @@ export function resolveRowExportOutput(params: {
     group?.ineligibleReason ||
     row.geoResolution.reviewReason ||
     modePlan.reviewReason ||
-    (status === 'BELUM_DIPROSES'
-      ? queueStatus === 'QUEUED' || queueStatus === 'CLASSIFIED_READY'
-        ? 'Terklasifikasi siap & masuk antrean perhitungan otomatis (QUEUED).'
-        : 'Belum dihitung (menunggu eksekusi batch).'
-      : 'Menunggu review.');
+    (status === 'PARTIAL_RESULT'
+      ? 'Sebagian segmen multimoda berhasil dan tersimpan, namun segmen lanjutan gagal; jarak total resmi dikosongkan.'
+      : status === 'BELUM_DIPROSES'
+        ? queueStatus === 'QUEUED' ||
+          queueStatus === 'ROUTE_READY' ||
+          queueStatus === 'MODE_CLASSIFIED' ||
+          queueStatus === 'CLASSIFIED_READY'
+          ? 'Terklasifikasi siap & masuk antrean perhitungan otomatis (QUEUED).'
+          : 'Belum dihitung (menunggu eksekusi batch).'
+        : 'Menunggu review.');
 
   const normalizedChainStr = (modePlan.normalized_mode_chain || []).join(' -> ');
   const {departureHub, arrivalHub} = deriveTransitDepartureArrivalHubs(result, modePlan);
@@ -351,6 +363,7 @@ function createEmptySummaryCounts(): Record<OutputCalculationStatus, number> {
     TRANSFER_BELUM_TERVERIFIKASI: 0,
     OUTLIER_JARAK: 0,
     SIMULASI_BUKAN_HASIL_VALID: 0,
+    PARTIAL_RESULT: 0,
     INCOMPLETE: 0,
     GAGAL_API: 0,
     GAGAL: 0,
@@ -473,6 +486,7 @@ export function buildMasterResultWorkbook(
     ['Status: TRANSFER_BELUM_TERVERIFIKASI', summaryCounts.TRANSFER_BELUM_TERVERIFIKASI, 'Simpul transfer multimoda belum terverifikasi atau rantai tidak kontinu'],
     ['Status: OUTLIER_JARAK', summaryCounts.OUTLIER_JARAK, 'Jarak anomali dibanding garis lurus geodesik — ditahan untuk audit (tidak dipendekkan)'],
     ['Status: MODE_TIDAK_TERSEDIA', summaryCounts.MODE_TIDAK_TERSEDIA, 'Moda tidak tersedia pada jaringan provider tanpa substitusi moda'],
+    ['Status: PARTIAL_RESULT', summaryCounts.PARTIAL_RESULT, 'Sebagian segmen multimoda berhasil dan tersimpan; segmen lanjutan gagal tanpa menebak total final'],
     ['Status: INCOMPLETE', summaryCounts.INCOMPLETE, 'Sebagian segmen multimoda gagal; tidak disubstitusi garis lurus'],
     ['Status: GAGAL_API', summaryCounts.GAGAL_API + summaryCounts.GAGAL, 'Gagal pada provider (error jaringan/kuota/permintaan)'],
     ['Status: BELUM_DIPROSES', summaryCounts.BELUM_DIPROSES, 'Belum dijalankan atau dijeda sebelum selesai'],
@@ -813,7 +827,7 @@ export function buildMasterResultWorkbook(
     ['Prinsip Utama', 'RESPONDENT-FIRST, DISTANCE-SECOND: Kepatuhan terhadap moda/operator/urutan segmen responden adalah syarat mutlak; jarak jaringan terpendek dipilih di antara kandidat yang patuh. Durasi bukan tujuan utama dan tidak pernah menukar moda.'],
     ['Hierarki Cache-First', 'Layer 1 (Database Seed JSON Google Maps) -> Layer 2 (IndexedDB lokal <=30 hari) -> Layer 3 (Place Cache terverifikasi) -> Layer 4 (Google Maps Live API via backend proxy).'],
     ['Kejujuran Dry-Run', 'Simulasi Dry-Run (0 API call) selalu diberi status SIMULASI_BUKAN_HASIL_VALID, tidak pernah masuk cache hasil valid, dan kolom jarak resmi pada MASTER_HASIL selalu dikosongkan.'],
-    ['Validasi Geodesik & Outlier', 'Jarak garis lurus (Haversine WGS-84) hanya digunakan sebagai pembanding diagnostik untuk menangkap anomali (<0.95x atau >2.6x rasio detour). Outlier ditahan sebagai OUTLIER_JARAK dan tidak pernah dipendekkan otomatis.'],
+    ['Validasi Geodesik & Outlier', 'Jarak garis lurus (Haversine WGS-84) hanya digunakan sebagai pembanding diagnostik. Rasio detour tinggi pada rute Google Maps yang valid diberi catatan WARNING_ANOMALY tanpa menolak atau memendekkan jarak; hanya error integritas nyata (ketidakcocokan penjumlahan segmen atau jarak <0.75x garis lurus >=2 km) yang ditandai OUTLIER_JARAK.'],
     ['Proksi Administratif', 'Jika responden hanya mencantumkan kecamatan atau kota/kabupaten tanpa alamat/kelurahan spesifik, perhitungan memakai proksi administratif konsisten dan ditandai BERHASIL_DENGAN_PROKSI.'],
     ['Multimoda Berurutan', 'Segmen multimoda dihitung berurutan (Asal -> Hub 1 -> Tujuan). Jika simpul transfer belum terverifikasi, rute dihentikan sebagai TRANSFER_BELUM_TERVERIFIKASI tanpa memutar ke kampus atau membagi jarak dengan persentase sintetik.'],
     ['Keamanan & Kepatuhan', 'API key Google Maps hanya tersimpan di variabel lingkungan server (maksimal 10 slot). Tidak ada API key pada browser, IndexedDB, log, maupun file Excel ini. Cache provider dibatasi maksimal 30 hari.'],

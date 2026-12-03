@@ -64,6 +64,34 @@ export function buildRouteFingerprint(params: {
   return `rfp_${stableHashHex(payload)}`;
 }
 
+export function buildSegmentPlaceKey(
+  place: Pick<CanonicalPlace, 'placeId' | 'lat' | 'lng'>
+): string {
+  const idPart = place.placeId ? place.placeId.trim() : 'coord';
+  return `${idPart}@${place.lat.toFixed(5)},${place.lng.toFixed(5)}`;
+}
+
+export function buildSegmentFingerprint(params: {
+  origin: Pick<CanonicalPlace, 'placeId' | 'lat' | 'lng'>;
+  destination: Pick<CanonicalPlace, 'placeId' | 'lat' | 'lng'>;
+  canonicalModeId: string;
+  serviceId: string | null;
+  departureProfileKey: string;
+}): string {
+  const originKey = buildSegmentPlaceKey(params.origin);
+  const destinationKey = buildSegmentPlaceKey(params.destination);
+  const payload = [
+    `so:${originKey}`,
+    `sd:${destinationKey}`,
+    `m:${params.canonicalModeId}`,
+    `s:${params.serviceId || 'none'}`,
+    `d:${params.departureProfileKey}`,
+    `a:${ALGORITHM_VERSION}`,
+    `r:${TRANSIT_REGISTRY_VERSION}`,
+  ].join('||');
+  return `sfp_${stableHashHex(payload)}`;
+}
+
 export function buildOrderedModeSignature(row: NormalizedRespondentRow): string {
   if (row.modePlan.segments.length === 0) {
     return `EMPTY:${row.modePlan.decisionCategory}`;

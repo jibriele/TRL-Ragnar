@@ -223,16 +223,19 @@ export function selectBestRouteCandidate(params: {
       );
       if (unverifiedServiceSeg) {
         anyServiceUnverified = true;
+        const missingMsg = unverifiedServiceSeg.serviceMissingEvidence?.join(' ') || '';
         evaluated.push({
           candidateId: cand.candidateId,
           compliant: false,
           serviceVerified: false,
+          serviceVerificationTier: unverifiedServiceSeg.serviceVerificationTier || 'SERVICE_UNVERIFIED',
           transfersVerified: true,
+          hubVerificationTier: unverifiedServiceSeg.hubVerificationTier || 'NOT_APPLICABLE',
           totalDistanceMeters: cand.totalDistanceMeters,
           walkingDistanceMeters: cand.walkingDistanceMeters,
           transferCount: cand.transferCount,
           durationSeconds: cand.durationSeconds,
-          eliminationReason: `Layanan transit pada segmen ${unverifiedServiceSeg.segmentIndex} (${unverifiedServiceSeg.rawModeText}) belum terverifikasi (SERVICE_UNVERIFIED).`,
+          eliminationReason: `Layanan transit pada segmen ${unverifiedServiceSeg.segmentIndex} (${unverifiedServiceSeg.rawModeText}) belum terverifikasi (SERVICE_UNVERIFIED). ${missingMsg}`.trim(),
         });
         continue;
       }
@@ -249,7 +252,9 @@ export function selectBestRouteCandidate(params: {
         candidateId: cand.candidateId,
         compliant: false,
         serviceVerified: false,
+        serviceVerificationTier: 'NOT_APPLICABLE',
         transfersVerified: false,
+        hubVerificationTier: 'NOT_APPLICABLE',
         totalDistanceMeters: cand.totalDistanceMeters,
         walkingDistanceMeters: cand.walkingDistanceMeters,
         transferCount: cand.transferCount,
@@ -260,6 +265,7 @@ export function selectBestRouteCandidate(params: {
       continue;
     }
 
+    let candServiceTier: EvaluatedCandidateRecord['serviceVerificationTier'] = 'NOT_APPLICABLE';
     if (!modePlan.isMultimodal && primarySeg) {
       // Single-segment mode compliance check
       if (
@@ -270,6 +276,7 @@ export function selectBestRouteCandidate(params: {
           candidateId: cand.candidateId,
           compliant: false,
           serviceVerified: false,
+          serviceVerificationTier: 'SERVICE_UNVERIFIED',
           transfersVerified: true,
           totalDistanceMeters: cand.totalDistanceMeters,
           walkingDistanceMeters: cand.walkingDistanceMeters,
@@ -285,12 +292,28 @@ export function selectBestRouteCandidate(params: {
           expectedModeId: primarySeg.canonicalModeId,
           observedSteps: cand.observedSteps,
         });
-        if (!svcCheck.verified) {
+        const isProxyTjBusCorridor =
+          !svcCheck.verified &&
+          geoResolution.isProxy &&
+          primarySeg.canonicalModeId === 'TRANSJAKARTA' &&
+          cand.observedSteps.some(
+            (s) =>
+              s.travelMode === 'TRANSIT' &&
+              (s.distanceMeters ?? 0) > 0 &&
+              (s.vehicleType === 'BUS' ||
+                s.vehicleType === 'BUS_TRANSIT' ||
+                /bus|koridor|transjabodetabek|grogol|balaraja|rambutan|kalideres/i.test(
+                  `${s.agencyName || ''} ${s.lineName || ''} ${s.arrivalStop || ''}`
+                ))
+          );
+
+        if (!svcCheck.verified && !isProxyTjBusCorridor) {
           anyServiceUnverified = true;
           evaluated.push({
             candidateId: cand.candidateId,
             compliant: false,
             serviceVerified: false,
+            serviceVerificationTier: svcCheck.tier,
             transfersVerified: true,
             totalDistanceMeters: cand.totalDistanceMeters,
             walkingDistanceMeters: cand.walkingDistanceMeters,
@@ -300,13 +323,18 @@ export function selectBestRouteCandidate(params: {
           });
           continue;
         }
+        candServiceTier = svcCheck.verified ? svcCheck.tier : 'INFERRED_SERVICE';
       }
+    } else if (modePlan.isMultimodal && cand.segments) {
+      const mainExecuted = cand.segments.find((s) => s.segmentRole === 'MAIN_MODE') ?? cand.segments[0];
+      candServiceTier = mainExecuted?.serviceVerificationTier ?? 'NOT_APPLICABLE';
     }
 
     evaluated.push({
       candidateId: cand.candidateId,
       compliant: true,
       serviceVerified: true,
+      serviceVerificationTier: candServiceTier,
       transfersVerified: true,
       totalDistanceMeters: cand.totalDistanceMeters,
       walkingDistanceMeters: cand.walkingDistanceMeters,
@@ -321,6 +349,8 @@ export function selectBestRouteCandidate(params: {
     });
   }
 
+  const evaluatedHubCandidates = candidates.flatMap((c) => c.evaluatedHubCandidates || []);
+
   if (validCandidates.length === 0) {
     let status: OutputCalculationStatus = 'MODE_TIDAK_TERSEDIA';
     let reason =
@@ -331,7 +361,9 @@ export function selectBestRouteCandidate(params: {
         'Rute multimoda memiliki simpul transfer belum terverifikasi atau rantai segmen tidak kontinu/berputar; jarak tidak dijumlahkan.';
     } else if (anyServiceUnverified) {
       status = 'SERVICE_UNVERIFIED';
+      const firstReason = evaluated.find((e) => !e.serviceVerified && e.eliminationReason)?.eliminationReason;
       reason =
+        firstReason ||
         'Kandidat rute dari provider tidak memiliki bukti operator/layanan transit yang sesuai moda responden (SERVICE_UNVERIFIED).';
     } else if (anyIncompleteSegment) {
       status = 'INCOMPLETE';
@@ -350,6 +382,7 @@ export function selectBestRouteCandidate(params: {
         proxyNarrative,
         singleCandidateDisclaimer: null,
         evaluatedCandidates: evaluated,
+        evaluatedHubCandidates: evaluatedHubCandidates.length > 0 ? evaluatedHubCandidates : undefined,
       },
       humanReason: reason,
     };
@@ -405,6 +438,7 @@ export function selectBestRouteCandidate(params: {
       proxyNarrative,
       singleCandidateDisclaimer,
       evaluatedCandidates: evaluated,
+      evaluatedHubCandidates: evaluatedHubCandidates.length > 0 ? evaluatedHubCandidates : undefined,
     },
     humanReason: humanReasonParts.join(' '),
   };

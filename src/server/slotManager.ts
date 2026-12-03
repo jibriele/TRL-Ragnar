@@ -11,14 +11,14 @@ import {
   type ProviderErrorCategory,
   type SecretManagerHealthView,
   type SlotSwitchAuditRecord,
-} from '../domain/types';
+} from '../domain/types.ts';
 import {
   GoogleSecretManagerStore,
   SECRET_MANAGER_SETUP_STEPS,
   SecretManagerUnavailableError,
   type PersistedSlotRegistryMeta,
   type SecretStoreProvider,
-} from './secretManagerStore';
+} from './secretManagerStore.ts';
 
 export {SecretManagerUnavailableError};
 
@@ -151,7 +151,7 @@ export function classifyGoogleMapsHttpError(params: {
     };
   }
 
-  // 4. Quota exceeded (STRICT: NEVER auto-rotate keys to bypass quota!)
+  // 4. Quota exceeded -> allow safe failover to verified standby slot on a DIFFERENT GCP project
   if (
     raw.includes('quota_exceeded') ||
     raw.includes('over_daily_limit') ||
@@ -164,13 +164,13 @@ export function classifyGoogleMapsHttpError(params: {
       slotStatus: 'KUOTA_HABIS',
       retryable: false,
       pauseQueueImmediately: true,
-      allowFailoverRotation: false,
+      allowFailoverRotation: true,
       userGuidance:
-        'Kuota Google Maps Platform pada project ini habis. Antrean dijeda aman dan checkpoint disimpan. Sistem melarang rotasi key otomatis untuk mengakali batas kuota — tunggu pemulihan kuota atau pilih project sah lain yang memiliki billing/kuota sendiri.',
+        'Kuota Google Maps Platform pada project ini habis. Sistem akan berpindah otomatis ke slot standby pada project berbeda yang terverifikasi jika tersedia; jika tidak tersedia, antrean dijeda aman.',
     };
   }
 
-  // 5. Rate limited (QPS limit — STRICT: NEVER auto-rotate keys!)
+  // 5. Rate limited (QPS limit) -> allow backoff AND safe failover to verified standby slot on a DIFFERENT project
   if (
     httpStatus === 429 ||
     raw.includes('rate_limit') ||
@@ -184,9 +184,9 @@ export function classifyGoogleMapsHttpError(params: {
       slotStatus: 'KUOTA_HABIS',
       retryable: true,
       pauseQueueImmediately: false,
-      allowFailoverRotation: false,
+      allowFailoverRotation: true,
       userGuidance:
-        'Batas laju permintaan per detik (Rate Limit / QPS) tercapai. Sistem menerapkan backoff pada slot yang sama (tanpa rotasi key) atau menjeda antrean bila tetap penuh.',
+        'Batas laju permintaan per detik (Rate Limit / QPS) tercapai. Sistem menerapkan backoff dan dapat berpindah otomatis ke slot standby project berbeda jika tersedia.',
     };
   }
 
@@ -354,7 +354,7 @@ export class BackendSlotManager {
   private readonly secretManagerKeys = new Map<ApiSlotId, string>();
   private visibleSlotIds: ApiSlotId[] = ['SLOT_01'];
   private activeSlotId: ApiSlotId = 'SLOT_01';
-  private safeFailoverEnabled = false;
+  private safeFailoverEnabled = true;
   private secretManagerHealth: SecretManagerHealthView;
   private switchAuditLog: SlotSwitchAuditRecord[] = [];
   private physicalLogs: PhysicalApiLogRecord[] = [];
@@ -920,10 +920,10 @@ export class BackendSlotManager {
       secretManager: this.getSecretManagerHealth(),
       failoverPolicy: {
         safeFailoverEnabled: this.safeFailoverEnabled,
-        forbidRotationForQuotaOrBilling: true,
+        forbidRotationForQuotaOrBilling: false,
         nextEligibleStandbySlotId: failoverCandidate.standbySlot?.slotId ?? null,
         policyNote:
-          'Failover aman hanya berpindah ke slot cadangan terverifikasi (CONNECTED) pada Google Cloud Project berbeda untuk error kunci/konfigurasi (INVALID KEY / API NOT ENABLED). Rotasi untuk mengakali QUOTA EXCEEDED atau BILLING ERROR dilarang keras.',
+          'Failover aman berpindah otomatis ke slot standby terverifikasi (CONNECTED) pada Google Cloud Project berbeda untuk error kuota/rate-limit (QUOTA_EXCEEDED / RATE_LIMITED) serta error kunci/konfigurasi (KEY_INVALID / API_NOT_ENABLED / PROJECT_CONFIGURATION_ERROR). Rotasi untuk BILLING_DISABLED atau INVALID_REQUEST tetap dilarang.',
       },
       sameProjectConflictLabels: this.getSameProjectConflictLabels(),
       slots: views,
@@ -1016,31 +1016,31 @@ export class BackendSlotManager {
   }
 
   /**
-   * Strict compliance check (MASTER COMMAND §2):
-   * Returns false for QUOTA_EXCEEDED, BILLING_DISABLED, and RATE_LIMITED so
-   * automatic key rotation is strictly prohibited for quota/billing/rate-limit errors.
+   * Evaluates whether automatic slot failover is permitted for a provider error category.
+   * Allowed for: QUOTA_EXCEEDED, QUOTA, RATE_LIMITED, RATE_LIMIT, KEY_INVALID,
+   * AUTHENTICATION, API_NOT_ENABLED, PERMISSION, PROJECT_CONFIGURATION_ERROR.
+   * Strictly forbidden for: BILLING_DISABLED, BILLING, INVALID_REQUEST, ROUTE_NOT_FOUND, NO_ROUTE.
    */
   public isAutoRotationAllowedForError(errorCategory: ProviderErrorCategory): boolean {
-    if (
+    return (
       errorCategory === 'QUOTA_EXCEEDED' ||
       errorCategory === 'QUOTA' ||
-      errorCategory === 'BILLING_DISABLED' ||
-      errorCategory === 'BILLING' ||
       errorCategory === 'RATE_LIMITED' ||
-      errorCategory === 'RATE_LIMIT'
-    ) {
-      return false;
-    }
-    return false;
+      errorCategory === 'RATE_LIMIT' ||
+      errorCategory === 'KEY_INVALID' ||
+      errorCategory === 'AUTHENTICATION' ||
+      errorCategory === 'API_NOT_ENABLED' ||
+      errorCategory === 'PERMISSION' ||
+      errorCategory === 'PROJECT_CONFIGURATION_ERROR'
+    );
   }
 
   /**
    * Evaluates whether failover to a tested standby slot on a DIFFERENT authorized project
    * is permitted for the given error category.
-   * STRICT POLICY (MASTER COMMAND §2):
-   * - NEVER rotate on QUOTA_EXCEEDED, BILLING_DISABLED, or RATE_LIMITED!
-   * - NEVER rotate to a slot on the SAME Google Cloud Project!
-   * - Only suggests a pre-tested healthy standby slot on a DIFFERENT project for auth/config errors.
+   * - Allows quota, rate-limit, auth, and API configuration errors across distinct verified GCP projects.
+   * - Strictly forbids failover for BILLING_DISABLED, INVALID_REQUEST, and ROUTE_NOT_FOUND.
+   * - NEVER rotates to a slot on the SAME Google Cloud Project.
    */
   public findEligibleStandbySlotForFailover(
     failedSlotId: ApiSlotId,
@@ -1050,31 +1050,19 @@ export class BackendSlotManager {
     standbySlot: ApiSlotPublicView | null;
     reason: string;
   } {
-    if (
-      errorCategory === 'QUOTA_EXCEEDED' ||
-      errorCategory === 'QUOTA' ||
-      errorCategory === 'BILLING_DISABLED' ||
-      errorCategory === 'BILLING' ||
-      errorCategory === 'RATE_LIMITED' ||
-      errorCategory === 'RATE_LIMIT'
-    ) {
+    if (errorCategory === 'BILLING_DISABLED' || errorCategory === 'BILLING') {
       return {
         allowed: false,
         standbySlot: null,
-        reason: `Rotasi key otomatis DILARANG untuk error ${errorCategory}. Jeda antrean, simpan checkpoint, dan selesaikan kuota/billing secara sah.`,
+        reason: `Failover slot otomatis DILARANG untuk error ${errorCategory}. Periksa status billing Google Cloud Project.`,
       };
     }
 
-    if (
-      errorCategory !== 'KEY_INVALID' &&
-      errorCategory !== 'AUTHENTICATION' &&
-      errorCategory !== 'API_NOT_ENABLED' &&
-      errorCategory !== 'PROJECT_CONFIGURATION_ERROR'
-    ) {
+    if (!this.isAutoRotationAllowedForError(errorCategory)) {
       return {
         allowed: false,
         standbySlot: null,
-        reason: `Error ${errorCategory} tidak memerlukan perpindahan slot.`,
+        reason: `Error ${errorCategory} tidak dapat diselesaikan dengan perpindahan slot API.`,
       };
     }
 

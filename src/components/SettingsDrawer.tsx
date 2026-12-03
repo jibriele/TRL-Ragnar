@@ -608,10 +608,11 @@ export function SettingsDrawer({
                       Prioritas Slot &amp; Failover Aman
                     </div>
                     <p className="text-[11px] leading-relaxed text-slate-500">
-                      Failover hanya berpindah ke slot cadangan berstatus{' '}
+                      Failover otomatis berpindah ke slot cadangan berstatus{' '}
                       <code className="font-semibold text-emerald-700">CONNECTED</code> pada Google Cloud
-                      Project berbeda saat terjadi error kunci/konfigurasi. Rotasi untuk mengakali{' '}
-                      <strong>QUOTA EXCEEDED</strong> atau <strong>BILLING ERROR</strong> dilarang keras.
+                      Project berbeda saat terjadi <strong>QUOTA_EXCEEDED</strong>,{' '}
+                      <strong>RATE_LIMITED</strong>, atau error kunci/konfigurasi. Rotasi untuk{' '}
+                      <strong>BILLING ERROR</strong> atau <strong>INVALID_REQUEST</strong> tetap dilarang.
                     </p>
                   </div>
                   <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 pt-0.5">
@@ -1120,6 +1121,30 @@ export function SettingsDrawer({
                       onUpdateSettings((prev) => ({
                         ...prev,
                         exportAnonymizedCopy: e.target.checked,
+                      }))
+                    }
+                    className="mt-1 h-4 w-4 rounded border-slate-300 text-[#1E3A8A]"
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-3 border-t border-slate-100 pt-3">
+                  <div>
+                    <div className="font-semibold text-slate-900">
+                      Auto-Run Setelah Import Master / Paket Lanjutan
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-500">
+                      Default nonaktif (0 API call saat membuka halaman/memuat file). Jika diaktifkan
+                      secara eksplisit dan slot API sudah siap, antrean layak proses langsung
+                      dijalankan otomatis setelah file diimpor.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.autoRunAfterImport)}
+                    onChange={(e) =>
+                      onUpdateSettings((prev) => ({
+                        ...prev,
+                        autoRunAfterImport: e.target.checked,
                       }))
                     }
                     className="mt-1 h-4 w-4 rounded border-slate-300 text-[#1E3A8A]"

@@ -152,13 +152,12 @@ export function validateMultimodalSegmentChain(params: {
 
 /**
  * Validates computed network distance against WGS-84 geodesic straight-line reference
- * and multimodal segment sum invariants (MASTER COMMAND §9).
+ * and multimodal segment sum invariants.
  *
  * Rules:
- * - Never auto-truncates or shortens an outlier! Holds it as `isOutlier: true` (`OUTLIER_JARAK`) for audit.
- * - Flags if `networkMeters < straightLineMeters * 0.95` (impossible shorter than straight line).
- * - Flags if `detourRatio > 2.6` for trips with geodesic >= 3 km (or `> 3.6` for shorter trips >= 800m).
- * - Checks multimodal sum equality (total === exact sum of segment distances).
+ * - Geodesic distance is DIAGNOSTIC ONLY — NEVER blocks or auto-truncates a valid Google Maps route!
+ * - High detour ratios emit `WARNING_ANOMALY` (`hasAnomalyWarning: true`, `isOutlier: false`) for audit.
+ * - Only marks `isOutlier: true` when real arithmetic/coordinate corruption occurs (e.g. multimodal segment sum mismatch or severe coordinate mismatch <0.75x on >=2km).
  */
 export function validateNetworkDistance(params: {
   origin: CanonicalPlace | null;
@@ -195,6 +194,9 @@ export function validateNetworkDistance(params: {
       isShorterThanGeodesic: false,
       isOutlier: false,
       outlierReason: null,
+      hasAnomalyWarning: false,
+      anomalyWarningFlag: null,
+      anomalyWarningReason: null,
       chainValid: chainCheck.valid,
       chainIssue: chainCheck.issue,
     };
@@ -218,6 +220,9 @@ export function validateNetworkDistance(params: {
           isShorterThanGeodesic: false,
           isOutlier: true,
           outlierReason: `Inkonsistensi penjumlahan segmen multimoda: total ${Math.round(networkDistanceMeters)} m != jumlah segmen ${segSum} m.`,
+          hasAnomalyWarning: true,
+          anomalyWarningFlag: 'WARNING_ANOMALY',
+          anomalyWarningReason: `Inkonsistensi penjumlahan segmen multimoda: total ${Math.round(networkDistanceMeters)} m != jumlah segmen ${segSum} m.`,
           chainValid: chainCheck.valid,
           chainIssue: chainCheck.issue,
         };
@@ -233,6 +238,9 @@ export function validateNetworkDistance(params: {
       isShorterThanGeodesic: false,
       isOutlier: false,
       outlierReason: null,
+      hasAnomalyWarning: false,
+      anomalyWarningFlag: null,
+      anomalyWarningReason: null,
       chainValid: chainCheck.valid,
       chainIssue: chainCheck.issue,
     };
@@ -240,40 +248,66 @@ export function validateNetworkDistance(params: {
 
   const detourRatio = Math.round((networkDistanceMeters / straightLineMeters) * 100) / 100;
   const isShorterThanGeodesic = networkDistanceMeters < straightLineMeters * 0.95;
+  const isSeverelyShorterThanGeodesic =
+    straightLineMeters >= 2000 && networkDistanceMeters < straightLineMeters * 0.75;
 
-  if (isShorterThanGeodesic) {
+  if (isSeverelyShorterThanGeodesic) {
+    const reason = `Koordinat/rute tidak konsisten: jarak jaringan (${(networkDistanceMeters / 1000).toFixed(2)} km) jauh lebih pendek (<0.75x) dari garis lurus geodesik (${(straightLineMeters / 1000).toFixed(2)} km).`;
     return {
       straightLineMeters,
       networkDistanceMeters: Math.round(networkDistanceMeters),
       detourRatio,
       isShorterThanGeodesic: true,
       isOutlier: true,
-      outlierReason: `Jarak jaringan (${(networkDistanceMeters / 1000).toFixed(2)} km) lebih pendek daripada jarak garis lurus geodesik (${(straightLineMeters / 1000).toFixed(2)} km) — ditahan untuk audit.`,
+      outlierReason: reason,
+      hasAnomalyWarning: true,
+      anomalyWarningFlag: 'WARNING_ANOMALY',
+      anomalyWarningReason: reason,
       chainValid: chainCheck.valid,
       chainIssue: chainCheck.issue,
     };
   }
 
-  // Outlier threshold:
-  // - >= 3 km straight-line: >2.6x geodesic (catches e.g. 42.986 km for ~10-12 km Kalideres->Trisakti!)
-  // - 800m..3 km straight-line: >3.6x geodesic
-  // - 250m..800m straight-line: >6.0x geodesic AND >5 km (catches e.g. 52 km for a 0.76 km Grogol trip!)
-  const maxAllowedRatio =
-    straightLineMeters >= 3000 ? 2.6 : straightLineMeters >= 800 ? 3.6 : 6.0;
-  const isOutlier =
+  if (isShorterThanGeodesic) {
+    const warnMsg = `WARNING_ANOMALY (Diagnostik): Jarak jaringan (${(networkDistanceMeters / 1000).toFixed(2)} km) sedikit lebih pendek dari garis lurus pembanding (${(straightLineMeters / 1000).toFixed(2)} km, rasio ${detourRatio.toFixed(2)}x) — hasil tetap disimpan untuk audit.`;
+    return {
+      straightLineMeters,
+      networkDistanceMeters: Math.round(networkDistanceMeters),
+      detourRatio,
+      isShorterThanGeodesic: true,
+      isOutlier: false,
+      outlierReason: null,
+      hasAnomalyWarning: true,
+      anomalyWarningFlag: 'WARNING_ANOMALY',
+      anomalyWarningReason: warnMsg,
+      chainValid: chainCheck.valid,
+      chainIssue: chainCheck.issue,
+    };
+  }
+
+  // Diagnostic detour ratio threshold:
+  // Emits WARNING_ANOMALY for audit ONLY — NEVER auto-blocks valid Google Maps routes as OUTLIER_JARAK!
+  const diagnosticThreshold =
+    straightLineMeters >= 3000 ? 2.6 : straightLineMeters >= 800 ? 3.5 : 5.0;
+  const hasHighDetourWarning =
     straightLineMeters >= 800
-      ? detourRatio > maxAllowedRatio
-      : detourRatio > maxAllowedRatio && networkDistanceMeters > 5000;
+      ? detourRatio > diagnosticThreshold
+      : detourRatio > diagnosticThreshold && networkDistanceMeters > 5000;
+
+  const warningReason = hasHighDetourWarning
+    ? `WARNING_ANOMALY (Diagnostik): Jarak jaringan ${(networkDistanceMeters / 1000).toFixed(2)} km bernilai ${detourRatio.toFixed(2)}x dari jarak garis lurus pembanding (${(straightLineMeters / 1000).toFixed(2)} km) akibat belokan/akses/satu arah — hasil tetap disimpan valid tanpa dipendekkan.`
+    : null;
 
   return {
     straightLineMeters,
     networkDistanceMeters: Math.round(networkDistanceMeters),
     detourRatio,
     isShorterThanGeodesic: false,
-    isOutlier,
-    outlierReason: isOutlier
-      ? `OUTLIER_JARAK: Jarak jaringan ${(networkDistanceMeters / 1000).toFixed(2)} km bernilai ${detourRatio.toFixed(2)}x dari jarak garis lurus pembanding (${(straightLineMeters / 1000).toFixed(2)} km). Hasil ditahan untuk audit asal/rute — tidak dipendekkan otomatis.`
-      : null,
+    isOutlier: false,
+    outlierReason: null,
+    hasAnomalyWarning: hasHighDetourWarning,
+    anomalyWarningFlag: hasHighDetourWarning ? 'WARNING_ANOMALY' : null,
+    anomalyWarningReason: warningReason,
     chainValid: chainCheck.valid,
     chainIssue: chainCheck.issue,
   };

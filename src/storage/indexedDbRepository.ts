@@ -6,6 +6,7 @@ import type {
   PhysicalApiLogRecord,
   RouteGroupResult,
   RouteJobRecord,
+  SegmentCacheEntry,
   WorkspaceCheckpoint,
 } from '../domain/types';
 import {DEFAULT_TRISAKTI_DESTINATION} from '../provider/googleMapsGateway';
@@ -32,6 +33,7 @@ export function createDefaultSettings(): NonSecretAppSettings {
     departureProfile: {...DEFAULT_DEPARTURE_PROFILES.UNSPECIFIED_PROVIDER_DEFAULT},
     maxConcurrency: 2,
     exportAnonymizedCopy: false,
+    autoRunAfterImport: false,
     activeSlotId: 'SLOT_01',
     providerProjectScopeLabel: 'Slot 01 — Project Utama',
     providerConnectionVersion: 1,
@@ -50,6 +52,7 @@ export function createEmptyWorkspaceSnapshot(
     jobs: {},
     results: {},
     placeResolutions: {},
+    segmentCache: {},
     historicalReferences: {},
     checkpoint: null,
     auditEvents: [],
@@ -119,6 +122,10 @@ export function migrateWorkspaceSnapshot(
     rows,
     routeGroups,
     results,
+    segmentCache:
+      snapshot.segmentCache && typeof snapshot.segmentCache === 'object'
+        ? {...snapshot.segmentCache}
+        : {},
     physicalApiLogs: Array.isArray(snapshot.physicalApiLogs) ? snapshot.physicalApiLogs : [],
     slotSwitchLogs: Array.isArray(snapshot.slotSwitchLogs) ? snapshot.slotSwitchLogs : [],
     settings: {
@@ -176,6 +183,7 @@ export interface WorkspaceRepository {
     job: RouteJobRecord;
     result?: RouteGroupResult;
     place?: {fingerprint: string; place: CanonicalPlace};
+    segmentCacheEntries?: SegmentCacheEntry[];
     checkpoint?: WorkspaceCheckpoint;
     auditEvent?: AuditEventRecord;
     physicalApiLogs?: PhysicalApiLogRecord[];
@@ -217,6 +225,7 @@ export class InMemoryWorkspaceRepository implements WorkspaceRepository {
     job: RouteJobRecord;
     result?: RouteGroupResult;
     place?: {fingerprint: string; place: CanonicalPlace};
+    segmentCacheEntries?: SegmentCacheEntry[];
     checkpoint?: WorkspaceCheckpoint;
     auditEvent?: AuditEventRecord;
     physicalApiLogs?: PhysicalApiLogRecord[];
@@ -228,6 +237,14 @@ export class InMemoryWorkspaceRepository implements WorkspaceRepository {
     }
     if (params.place) {
       next.placeResolutions[params.place.fingerprint] = params.place.place;
+    }
+    if (params.segmentCacheEntries && params.segmentCacheEntries.length > 0) {
+      next.segmentCache = next.segmentCache || {};
+      for (const entry of params.segmentCacheEntries) {
+        if (entry && entry.segment.source !== 'DRY_RUN_MOCK' && entry.segment.distanceMeters && entry.segment.distanceMeters > 0) {
+          next.segmentCache[entry.segmentFingerprint] = entry;
+        }
+      }
     }
     if (params.checkpoint) {
       next.checkpoint = params.checkpoint;
@@ -349,6 +366,7 @@ export class IndexedDbWorkspaceRepository implements WorkspaceRepository {
     job: RouteJobRecord;
     result?: RouteGroupResult;
     place?: {fingerprint: string; place: CanonicalPlace};
+    segmentCacheEntries?: SegmentCacheEntry[];
     checkpoint?: WorkspaceCheckpoint;
     auditEvent?: AuditEventRecord;
     physicalApiLogs?: PhysicalApiLogRecord[];
@@ -360,6 +378,14 @@ export class IndexedDbWorkspaceRepository implements WorkspaceRepository {
     }
     if (params.place) {
       next.placeResolutions[params.place.fingerprint] = params.place.place;
+    }
+    if (params.segmentCacheEntries && params.segmentCacheEntries.length > 0) {
+      next.segmentCache = next.segmentCache || {};
+      for (const entry of params.segmentCacheEntries) {
+        if (entry && entry.segment.source !== 'DRY_RUN_MOCK' && entry.segment.distanceMeters && entry.segment.distanceMeters > 0) {
+          next.segmentCache[entry.segmentFingerprint] = entry;
+        }
+      }
     }
     if (params.checkpoint) {
       next.checkpoint = params.checkpoint;

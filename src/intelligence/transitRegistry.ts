@@ -1,12 +1,14 @@
 import {
   TRANSIT_REGISTRY_VERSION,
   type CanonicalModeId,
+  type HubVerificationTier,
+  type ServiceVerificationTier,
   type TransitServiceDefinition,
 } from '../domain/types';
 
 export const TRANSIT_REGISTRY_SOURCE =
   'Registri Jaringan Transit Jabodetabek (PT KCI / PT TransJakarta / PT MRT Jakarta / PT LRT Jakarta / KAI LRT Jabodebek — Referensi Publik Terkurasi)';
-export const TRANSIT_REGISTRY_UPDATED_AT = '2026-12-01';
+export const TRANSIT_REGISTRY_UPDATED_AT = '2026-12-02';
 export const TRANSIT_REGISTRY_LICENSE_NOTE =
   'Referensi identifikasi layanan/operator & simpul integrasi resmi untuk validasi penelitian; jadwal operasional aktual tunduk pada data operator/GTFS terkini.';
 
@@ -63,13 +65,12 @@ export const TRANSIT_SERVICE_REGISTRY: readonly TransitServiceDefinition[] = [
       'rangkasbitung line',
       'tangerang line',
       'tanjung priok line',
-      'stasiun',
     ],
     source: TRANSIT_REGISTRY_SOURCE,
     updatedAt: TRANSIT_REGISTRY_UPDATED_AT,
     licenseNote: TRANSIT_REGISTRY_LICENSE_NOTE,
     verificationGuidance:
-      'Vehicle class RAIL saja tidak membuktikan KRL Commuter Line; perlu bukti agency/line KAI Commuter/KRL atau stasiun KRL.',
+      'Vehicle class RAIL saja atau kata generik "kereta"/"stasiun" TIDAK cukup untuk membuktikan KRL Commuter Line; wajib bukti operator KAI Commuter/KCI, jalur KRL dikenal, atau COMMUTER_TRAIN dengan pasangan stasiun KRL valid.',
   },
   {
     serviceId: 'mrt_jakarta_ns',
@@ -489,11 +490,165 @@ export function getTransitServiceById(serviceId: string): TransitServiceDefiniti
   return TRANSIT_SERVICE_REGISTRY.find((svc) => svc.serviceId === serviceId) ?? null;
 }
 
+export interface CuratedAccessHubSpec {
+  id: string;
+  name: string;
+  address: string;
+  lat: number;
+  lng: number;
+  modes: CanonicalModeId[];
+  coordinateSource: string;
+}
+
+export const JABODETABEK_CURATED_ACCESS_HUBS: readonly CuratedAccessHubSpec[] = [
+  // KRL Commuter Line access stations
+  {id: 'krl_bogor', name: 'Stasiun KRL Bogor', address: 'Jl. Nyi Raja Permas, Kota Bogor', lat: -6.5955, lng: 106.7906, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_cilebut', name: 'Stasiun KRL Cilebut', address: 'Sukaraja, Kabupaten Bogor', lat: -6.5305, lng: 106.8005, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_bojong_gede', name: 'Stasiun KRL Bojong Gede', address: 'Bojong Gede, Kabupaten Bogor', lat: -6.4932, lng: 106.7949, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_citayam', name: 'Stasiun KRL Citayam', address: 'Bojong Pondok Terong, Cipayung, Kota Depok', lat: -6.4487, lng: 106.8024, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_depok_baru', name: 'Stasiun KRL Depok Baru', address: 'Jl. Stasiun Depok Baru, Pancoran Mas, Kota Depok', lat: -6.3910, lng: 106.8217, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_ui', name: 'Stasiun KRL Universitas Indonesia', address: 'Beji, Kota Depok', lat: -6.3606, lng: 106.8318, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_pasar_minggu', name: 'Stasiun KRL Pasar Minggu', address: 'Pasar Minggu, Jakarta Selatan', lat: -6.2844, lng: 106.8444, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_cikarang', name: 'Stasiun KRL Cikarang', address: 'Cikarang Utara, Kabupaten Bekasi', lat: -6.2554, lng: 107.1456, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_tambun', name: 'Stasiun KRL Tambun', address: 'Tambun Selatan, Kabupaten Bekasi', lat: -6.2598, lng: 107.0563, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_bekasi_timur', name: 'Stasiun KRL Bekasi Timur', address: 'Bekasi Timur, Kota Bekasi', lat: -6.2452, lng: 107.0191, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_bekasi', name: 'Stasiun KRL Bekasi', address: 'Jl. Ir. H. Juanda, Bekasi Selatan, Kota Bekasi', lat: -6.2362, lng: 106.9994, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_cakung', name: 'Stasiun KRL Cakung', address: 'Cakung, Jakarta Timur', lat: -6.2194, lng: 106.9522, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_tigaraksa', name: 'Stasiun KRL Tigaraksa', address: 'Cikasungka, Solear, Kabupaten Tangerang', lat: -6.3075, lng: 106.4694, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_cikoya', name: 'Stasiun KRL Cikoya', address: 'Cikuya, Solear, Kabupaten Tangerang', lat: -6.3198, lng: 106.4535, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_daru', name: 'Stasiun KRL Daru', address: 'Jambe, Kabupaten Tangerang', lat: -6.3298, lng: 106.4470, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_tenjo', name: 'Stasiun KRL Tenjo', address: 'Tenjo, Kabupaten Bogor', lat: -6.3422, lng: 106.4258, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_parung_panjang', name: 'Stasiun KRL Parung Panjang', address: 'Parung Panjang, Kabupaten Bogor', lat: -6.3452, lng: 106.5687, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_cisauk', name: 'Stasiun KRL Cisauk (Intermoda BSD)', address: 'Cisauk, Kabupaten Tangerang', lat: -6.3247, lng: 106.6413, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_serpong', name: 'Stasiun KRL Serpong', address: 'Serpong, Kota Tangerang Selatan', lat: -6.3204, lng: 106.6634, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_rawa_buntu', name: 'Stasiun KRL Rawa Buntu (BSD)', address: 'Serpong, Kota Tangerang Selatan', lat: -6.3144, lng: 106.6762, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_sudimara', name: 'Stasiun KRL Sudimara (Ciputat/Bintaro)', address: 'Ciputat, Kota Tangerang Selatan', lat: -6.2969, lng: 106.7128, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_tangerang', name: 'Stasiun KRL Tangerang', address: 'Sukarasa, Kota Tangerang', lat: -6.1766, lng: 106.6327, modes: ['KRL_COMMUTER', 'RAIL_GENERIC', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_tanah_tinggi', name: 'Stasiun KRL Tanah Tinggi', address: 'Tangerang, Kota Tangerang', lat: -6.1782, lng: 106.6458, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_batuceper', name: 'Stasiun KRL Batuceper', address: 'Batuceper, Kota Tangerang', lat: -6.1715, lng: 106.6637, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_poris', name: 'Stasiun KRL Poris', address: 'Batuceper, Kota Tangerang', lat: -6.1704, lng: 106.6808, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_kalideres', name: 'Stasiun KRL Kalideres', address: 'Kalideres, Jakarta Barat', lat: -6.1653, lng: 106.7042, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_taman_kota', name: 'Stasiun KRL Taman Kota', address: 'Kembangan / Cengkareng, Jakarta Barat', lat: -6.1578, lng: 106.7564, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_tanjung_priok', name: 'Stasiun KRL Tanjung Priok', address: 'Tanjung Priok, Jakarta Utara', lat: -6.1107, lng: 106.8814, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_manggarai', name: 'Stasiun KRL Manggarai', address: 'Tebet, Jakarta Selatan', lat: -6.2099, lng: 106.8502, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_tanah_abang', name: 'Stasiun KRL Tanah Abang', address: 'Tanah Abang, Jakarta Pusat', lat: -6.1856, lng: 106.8109, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_duri', name: 'Stasiun KRL Duri', address: 'Tambora, Jakarta Barat', lat: -6.1553, lng: 106.8012, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'krl_grogol', name: 'Stasiun KRL Grogol', address: 'Jl. Prof. Dr. Latumeten, Grogol, Jakarta Barat', lat: -6.1618, lng: 106.7894, modes: ['KRL_COMMUTER', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+
+  // MRT Jakarta access stations
+  {id: 'mrt_lebak_bulus', name: 'Stasiun MRT Lebak Bulus Grab', address: 'Cilandak, Jakarta Selatan', lat: -6.2894, lng: 106.7749, modes: ['MRT_JAKARTA', 'RAIL_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'mrt_fatmawati', name: 'Stasiun MRT Fatmawati Indomaret', address: 'Cilandak, Jakarta Selatan', lat: -6.2925, lng: 106.7926, modes: ['MRT_JAKARTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'mrt_blok_m', name: 'Stasiun MRT Blok M BCA', address: 'Kebayoran Baru, Jakarta Selatan', lat: -6.2444, lng: 106.7981, modes: ['MRT_JAKARTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'mrt_senayan', name: 'Stasiun MRT Senayan Mastercard', address: 'Kebayoran Baru, Jakarta Selatan', lat: -6.2266, lng: 106.8025, modes: ['MRT_JAKARTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'mrt_dukuh_atas', name: 'Stasiun MRT Dukuh Atas BNI', address: 'Jl. Jend. Sudirman, Jakarta Pusat', lat: -6.2008, lng: 106.8228, modes: ['MRT_JAKARTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+
+  // LRT Jabodebek & LRT Jakarta access stations
+  {id: 'lrt_jb_harjamukti', name: 'Stasiun LRT Jabodebek Harjamukti (Cibubur)', address: 'Cimanggis, Kota Depok', lat: -6.3736, lng: 106.8950, modes: ['LRT_JABODEBEK'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'lrt_jb_jatimulya', name: 'Stasiun LRT Jabodebek Jatimulya (Bekasi Timur)', address: 'Tambun Selatan, Bekasi', lat: -6.2597, lng: 107.0189, modes: ['LRT_JABODEBEK'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'lrt_jb_bekasi_barat', name: 'Stasiun LRT Jabodebek Bekasi Barat', address: 'Bekasi Selatan, Kota Bekasi', lat: -6.2535, lng: 106.9904, modes: ['LRT_JABODEBEK'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'lrt_jb_cawang', name: 'Stasiun LRT Jabodebek Cawang', address: 'Kramat Jati, Jakarta Timur', lat: -6.2459, lng: 106.8712, modes: ['LRT_JABODEBEK'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'lrt_jb_dukuh_atas', name: 'Stasiun LRT Dukuh Atas', address: 'Setiabudi, Jakarta Selatan', lat: -6.2046, lng: 106.8256, modes: ['LRT_JABODEBEK'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'lrt_jkt_pegangsaan_dua', name: 'Stasiun LRT Jakarta Pegangsaan Dua', address: 'Kelapa Gading, Jakarta Utara', lat: -6.1656, lng: 106.9143, modes: ['LRT_JAKARTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'lrt_jkt_velodrome', name: 'Stasiun LRT Jakarta Velodrome', address: 'Pulo Gadung, Jakarta Timur', lat: -6.1927, lng: 106.8902, modes: ['LRT_JAKARTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+
+  // TransJakarta / BRT & Bus access haltes
+  {id: 'tj_poris_plawad', name: 'Terminal / Halte TransJakarta Poris Plawad', address: 'Poris Plawad, Cipondoh, Kota Tangerang', lat: -6.1712, lng: 106.6644, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_summarecon_bekasi', name: 'Halte TransJakarta Summarecon Bekasi', address: 'Bekasi Utara, Kota Bekasi', lat: -6.2266, lng: 107.0012, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_kalideres', name: 'Halte TransJakarta Kalideres', address: 'Jl. Daan Mogot, Kalideres, Jakarta Barat', lat: -6.1544, lng: 106.7056, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_rawa_buaya', name: 'Halte TransJakarta Rawa Buaya', address: 'Cengkareng, Jakarta Barat', lat: -6.1537, lng: 106.7279, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_puri_beta', name: 'Halte TransJakarta Puri Beta (Ciledug)', address: 'Larangan, Kota Tangerang', lat: -6.2292, lng: 106.7165, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_lebak_bulus', name: 'Halte TransJakarta Lebak Bulus', address: 'Cilandak, Jakarta Selatan', lat: -6.2896, lng: 106.7743, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'TRANSIT_GENERIC'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_blok_m', name: 'Terminal / Halte TransJakarta Blok M', address: 'Kebayoran Baru, Jakarta Selatan', lat: -6.2433, lng: 106.7997, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_depok_margonda', name: 'Halte TransJakarta / Terminal Depok Margonda', address: 'Pancoran Mas, Kota Depok', lat: -6.3924, lng: 106.8235, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_bekasi_barat', name: 'Halte TransJakarta / Pool Bus Bekasi Barat', address: 'Bekasi Selatan, Kota Bekasi', lat: -6.2489, lng: 106.9922, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_rawamangun', name: 'Halte TransJakarta Pemuda Rawamangun', address: 'Pulo Gadung, Jakarta Timur', lat: -6.1931, lng: 106.8890, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_kampung_rambutan', name: 'Terminal / Halte TransJakarta Kampung Rambutan', address: 'Ciracas, Jakarta Timur', lat: -6.3095, lng: 106.8824, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_kelapa_gading', name: 'Halte TransJakarta Sunter Kelapa Gading', address: 'Kelapa Gading, Jakarta Utara', lat: -6.1536, lng: 106.8920, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_cawang', name: 'Halte TransJakarta Cawang Sentral', address: 'Jatinegara / Kramat Jati, Jakarta Timur', lat: -6.2504, lng: 106.8732, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_pluit', name: 'Halte TransJakarta Pluit', address: 'Penjaringan, Jakarta Utara', lat: -6.1157, lng: 106.7905, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_bsd_serpong', name: 'Halte TransJakarta / Terminal Intermoda BSD', address: 'Serpong, Kota Tangerang Selatan', lat: -6.3016, lng: 106.6435, modes: ['TRANSJAKARTA', 'BUS_UMUM', 'BUS_ANTARKOTA'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_tanjung_duren', name: 'Halte TransJakarta Tanjung Duren', address: 'Grogol Petamburan, Jakarta Barat', lat: -6.1765, lng: 106.7864, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_slipi_kemanggisan', name: 'Halte TransJakarta Slipi Kemanggisan', address: 'Palmerah, Jakarta Barat', lat: -6.1912, lng: 106.7975, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_harmoni', name: 'Halte TransJakarta Harmoni', address: 'Gambir, Jakarta Pusat', lat: -6.1670, lng: 106.8202, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_tanah_abang', name: 'Halte TransJakarta / Explorer Tanah Abang', address: 'Tanah Abang, Jakarta Pusat', lat: -6.1856, lng: 106.8112, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_pasar_minggu', name: 'Halte TransJakarta / Terminal Pasar Minggu', address: 'Pasar Minggu, Jakarta Selatan', lat: -6.2839, lng: 106.8421, modes: ['TRANSJAKARTA', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+  {id: 'tj_grogol_1', name: 'Halte Grogol 1 / Stasiun Grogol', address: 'Jl. Kyai Tapa / Latumeten, Grogol, Jakarta Barat', lat: -6.1652, lng: 106.7897, modes: ['TRANSJAKARTA', 'KRL_COMMUTER', 'BUS_UMUM'], coordinateSource: 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED'},
+];
+
+export const KRL_KNOWN_STATION_TOKENS: readonly string[] = [
+  'tigaraksa', 'cikoya', 'daru', 'tenjo', 'maja', 'citeras', 'rangkasbitung',
+  'parung panjang', 'cicayur', 'cisauk', 'serpong', 'rawa buntu', 'sudimara',
+  'jurang mangu', 'pondok ranji', 'kebayoran', 'palmerah', 'tanah abang',
+  'tangerang', 'tanah tinggi', 'batuceper', 'batu ceper', 'poris', 'kalideres',
+  'rawa buaya', 'bojong indah', 'taman kota', 'pesing', 'grogol', 'duri',
+  'bogor', 'cilebut', 'bojong gede', 'bojonggede', 'citayam', 'depok',
+  'depok baru', 'pondok cina', 'universitas indonesia', 'universitas pancasila',
+  'lenteng agung', 'tanjung barat', 'pasar minggu', 'duren kalibata', 'cawang',
+  'tebet', 'manggarai', 'cikini', 'gondangdia', 'juanda', 'sawah besar',
+  'mangga besar', 'jayakarta', 'jakarta kota', 'cikarang', 'metland telagamurni',
+  'cibitung', 'tambun', 'bekasi timur', 'bekasi', 'kranji', 'cakung',
+  'klender baru', 'buaran', 'klender', 'jatinegara', 'matraman', 'kramat',
+  'gang sentiong', 'pasar senen', 'kemayoran', 'rajawali', 'kampung bandan',
+  'angke', 'sudirman', 'karet', 'bni city', 'tanjung priok', 'ancol',
+];
+
+export const KRL_KNOWN_LINE_TOKENS: readonly string[] = [
+  'commuter line', 'commuterline', 'krl commuter', 'krl',
+  'rangkasbitung line', 'tangerang line', 'bogor line', 'cikarang line',
+  'tanjung priok line', 'lin rangkasbitung', 'lin tangerang', 'lin bogor',
+  'lin cikarang', 'lin tanjung priok', 'green line', 'brown line',
+  'red line', 'blue line', 'pink line', 'commuter',
+];
+
+export const KRL_KNOWN_OPERATOR_TOKENS: readonly string[] = [
+  'kai commuter', 'kereta commuter indonesia', 'pt keretacommuter', 'pt kci', 'kci',
+];
+
+const MRT_KNOWN_STATIONS = [
+  'lebak bulus', 'fatmawati', 'cipete raya', 'haji nawi', 'blok a', 'blok m',
+  'asean', 'senayan', 'istora', 'bendungan hilir', 'setiabudi', 'dukuh atas', 'bundaran hi',
+];
+
+const LRT_JAKARTA_KNOWN_STATIONS = [
+  'pegangsaan dua', 'boulevard utara', 'boulevard selatan', 'pulomas', 'equestrian', 'velodrome', 'rawamangun',
+];
+
+const LRT_JABODEBEK_KNOWN_STATIONS = [
+  'harjamukti', 'ciracas', 'kampung rambutan', 'taman mini', 'jatimulya',
+  'bekasi barat', 'cikunir', 'jatibening', 'halim', 'cawang', 'ciliwung',
+  'cikoko', 'pancoran', 'kuningan', 'rasuna said',
+];
+
+function matchKnownStationToken(stopText: string, knownList: readonly string[]): string | null {
+  const norm = (stopText || '').toLowerCase().trim();
+  if (!norm) return null;
+  for (const tok of knownList) {
+    if (norm.includes(tok)) return tok;
+  }
+  return null;
+}
+
+export interface TransitVerificationOutput {
+  verified: boolean;
+  status: 'VERIFIED' | 'SERVICE_UNVERIFIED' | 'NOT_APPLICABLE';
+  tier: ServiceVerificationTier;
+  observedAgency: string | null;
+  observedLine: string | null;
+  observedVehicleTypes: string[];
+  observedStops: string[];
+  evidenceMatched: string[];
+  missingEvidence: string[];
+  reason: string;
+}
+
 /**
- * Strict service evidence verification (Chunk 03 §4 & Chunk 04 §4):
- * Generic vehicle class BUS never proves TransJakarta;
- * Generic vehicle class RAIL never proves KRL Commuter Line;
- * LRT Jakarta never matches LRT Jabodebek.
+ * Multi-layered transit service evidence verification (BAGIAN 2 & BAGIAN 9 TEST H):
+ * - Generic vehicle class RAIL alone, bare word "kereta", or bare word "stasiun" NEVER proves KRL!
+ * - Strong proof for KRL includes:
+ *   1. VERIFIED_OPERATOR: KAI Commuter / PT Kereta Commuter Indonesia / KCI
+ *   2. VERIFIED_LINE: Recognized KRL Commuter Line route name
+ *   3. VERIFIED_STATION_CORRIDOR: COMMUTER_TRAIN (or HEAVY_RAIL) + verified KRL origin/destination stations in registry (even when agencyName is empty!)
+ * - Strict isolation across KRL, MRT Jakarta, LRT Jakarta, LRT Jabodebek, TransJakarta, Mikrotrans, Angkot, and Bus Umum.
  */
 export function verifyTransitServiceEvidence(params: {
   expectedModeId: CanonicalModeId;
@@ -506,20 +661,19 @@ export function verifyTransitServiceEvidence(params: {
     departureStop?: string;
     arrivalStop?: string;
   }>;
-}): {
-  verified: boolean;
-  status: 'VERIFIED' | 'SERVICE_UNVERIFIED' | 'NOT_APPLICABLE';
-  observedAgency: string | null;
-  observedLine: string | null;
-  reason: string;
-} {
+}): TransitVerificationOutput {
   const service = getTransitServiceByCanonicalMode(params.expectedModeId);
   if (!service) {
     return {
       verified: true,
       status: 'NOT_APPLICABLE',
+      tier: 'NOT_APPLICABLE',
       observedAgency: null,
       observedLine: null,
+      observedVehicleTypes: [],
+      observedStops: [],
+      evidenceMatched: [],
+      missingEvidence: [],
       reason: 'Moda non-transit spesifik; tidak memerlukan verifikasi operator transit.',
     };
   }
@@ -529,152 +683,573 @@ export function verifyTransitServiceEvidence(params: {
     return {
       verified: false,
       status: 'SERVICE_UNVERIFIED',
+      tier: 'SERVICE_UNVERIFIED',
       observedAgency: null,
       observedLine: null,
+      observedVehicleTypes: [],
+      observedStops: [],
+      evidenceMatched: [],
+      missingEvidence: [`Tidak ada step TRANSIT pada kandidat rute untuk layanan ${service.name}.`],
       reason: `Tidak ditemukan step TRANSIT dari provider untuk membuktikan layanan ${service.name}.`,
     };
   }
 
-  const combinedEvidenceText = transitSteps
-    .map((s) =>
-      [s.agencyName, s.lineName, s.lineShortName, s.departureStop, s.arrivalStop]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase()
-    )
-    .join(' | ');
+  const observedVehicleTypes = Array.from(
+    new Set(transitSteps.map((s) => (s.vehicleType || '').toUpperCase().trim()).filter(Boolean))
+  );
+  const observedStops = transitSteps
+    .flatMap((s) => [s.departureStop, s.arrivalStop])
+    .filter((x): x is string => Boolean(x && x.trim()));
+
+  const agencyBlob = transitSteps.map((s) => s.agencyName || '').join(' ').toLowerCase();
+  const lineBlob = transitSteps
+    .map((s) => `${s.lineName || ''} ${s.lineShortName || ''}`)
+    .join(' ')
+    .toLowerCase();
+  const stopsBlob = observedStops.join(' ').toLowerCase();
+  const combinedEvidenceText = `${agencyBlob} ${lineBlob} ${stopsBlob}`.trim();
 
   const firstStep = transitSteps[0];
-  const observedAgency = firstStep.agencyName || null;
-  const observedLine = firstStep.lineName || firstStep.lineShortName || null;
+  const observedAgency = firstStep.agencyName?.trim() || null;
+  const observedLine = firstStep.lineName?.trim() || firstStep.lineShortName?.trim() || null;
 
-  // Cross-service conflict guards (strictly separate KRL vs MRT vs LRT Jakarta vs LRT Jabodebek)
-  if (
-    params.expectedModeId === 'LRT_JAKARTA' &&
-    combinedEvidenceText.includes('jabodebek')
-  ) {
-    return {
-      verified: false,
-      status: 'SERVICE_UNVERIFIED',
-      observedAgency,
-      observedLine,
-      reason:
-        'Provider mengembalikan LRT Jabodebek, bukan LRT Jakarta (operator & koridor berbeda).',
-    };
-  }
-  if (
-    params.expectedModeId === 'LRT_JABODEBEK' &&
-    combinedEvidenceText.includes('lrt jakarta')
-  ) {
-    return {
-      verified: false,
-      status: 'SERVICE_UNVERIFIED',
-      observedAgency,
-      observedLine,
-      reason:
-        'Provider mengembalikan LRT Jakarta, bukan LRT Jabodebek (operator & koridor berbeda).',
-    };
-  }
-  if (
-    params.expectedModeId === 'KRL_COMMUTER' &&
-    (combinedEvidenceText.includes('mrt jakarta') || combinedEvidenceText.includes('lrt'))
-  ) {
-    return {
-      verified: false,
-      status: 'SERVICE_UNVERIFIED',
-      observedAgency,
-      observedLine,
-      reason: 'Provider mengembalikan MRT/LRT, bukan KRL Commuter Line.',
-    };
-  }
-  if (
-    params.expectedModeId === 'TRANSJAKARTA' &&
-    (combinedEvidenceText.includes('angkot') || combinedEvidenceText.includes('mayasari'))
-  ) {
-    return {
-      verified: false,
-      status: 'SERVICE_UNVERIFIED',
-      observedAgency,
-      observedLine,
-      reason: 'Provider mengembalikan bus umum/angkot, bukan TransJakarta.',
-    };
+  // Cross-service conflict guards (strictly separate KRL vs MRT vs LRT Jakarta vs LRT Jabodebek vs TJ vs Mikrotrans vs Angkot vs Bus Umum)
+  if (params.expectedModeId === 'LRT_JAKARTA') {
+    if (
+      combinedEvidenceText.includes('jabodebek') ||
+      LRT_JABODEBEK_KNOWN_STATIONS.some((st) => combinedEvidenceText.includes(st)) ||
+      combinedEvidenceText.includes('mrt') ||
+      combinedEvidenceText.includes('krl') ||
+      observedVehicleTypes.some((v) => v === 'BUS' || v === 'COMMUTER_TRAIN' || v === 'SUBWAY')
+    ) {
+      return {
+        verified: false,
+        status: 'SERVICE_UNVERIFIED',
+        tier: 'SERVICE_UNVERIFIED',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [],
+        missingEvidence: ['Bukti operator/koridor mengarah ke layanan lain, bukan LRT Jakarta (Pegangsaan Dua–Velodrome).'],
+        reason: 'Provider mengembalikan LRT Jabodebek / moda rel atau bus lain, bukan LRT Jakarta.',
+      };
+    }
   }
 
-  // Must have concrete operator/line/stop evidence tokens — vehicleType BUS or RAIL alone is NOT sufficient!
-  const matchedToken = service.requiredEvidenceTokens.find((token) =>
-    combinedEvidenceText.includes(token.toLowerCase())
-  );
+  if (params.expectedModeId === 'LRT_JABODEBEK') {
+    if (
+      combinedEvidenceText.includes('lrt jakarta') ||
+      combinedEvidenceText.includes('lrtj') ||
+      LRT_JAKARTA_KNOWN_STATIONS.some((st) => combinedEvidenceText.includes(st)) ||
+      combinedEvidenceText.includes('mrt') ||
+      combinedEvidenceText.includes('krl') ||
+      observedVehicleTypes.some((v) => v === 'BUS' || v === 'COMMUTER_TRAIN' || v === 'SUBWAY')
+    ) {
+      return {
+        verified: false,
+        status: 'SERVICE_UNVERIFIED',
+        tier: 'SERVICE_UNVERIFIED',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [],
+        missingEvidence: ['Bukti operator/koridor mengarah ke LRT Jakarta atau moda lain, bukan LRT Jabodebek.'],
+        reason: 'Provider mengembalikan LRT Jakarta / moda lain, bukan LRT Jabodebek.',
+      };
+    }
+  }
 
-  if (!matchedToken) {
-    const vehicleTypes = transitSteps
-      .map((s) => s.vehicleType || 'UNKNOWN')
-      .join(', ');
+  if (params.expectedModeId === 'MRT_JAKARTA') {
+    if (
+      combinedEvidenceText.includes('krl') ||
+      combinedEvidenceText.includes('commuter') ||
+      combinedEvidenceText.includes('lrt') ||
+      observedVehicleTypes.some((v) => v === 'COMMUTER_TRAIN' || v === 'LIGHT_RAIL' || v === 'BUS')
+    ) {
+      return {
+        verified: false,
+        status: 'SERVICE_UNVERIFIED',
+        tier: 'SERVICE_UNVERIFIED',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [],
+        missingEvidence: ['Provider mengembalikan KRL/LRT/Bus, bukan MRT Jakarta.'],
+        reason: 'Provider mengembalikan KRL/LRT/Bus, bukan MRT Jakarta.',
+      };
+    }
+  }
+
+  if (params.expectedModeId === 'KRL_COMMUTER') {
+    const isNonKrlRailOrBus =
+      combinedEvidenceText.includes('mrt jakarta') ||
+      combinedEvidenceText.includes('mrtj') ||
+      combinedEvidenceText.includes('ratangga') ||
+      combinedEvidenceText.includes('lrt') ||
+      combinedEvidenceText.includes('transjakarta') ||
+      combinedEvidenceText.includes('mikrotrans') ||
+      observedVehicleTypes.every((v) => v === 'SUBWAY' || v === 'LIGHT_RAIL' || v === 'BUS' || v === 'SHARE_TAXI');
+
+    if (isNonKrlRailOrBus && observedVehicleTypes.length > 0) {
+      return {
+        verified: false,
+        status: 'SERVICE_UNVERIFIED',
+        tier: 'SERVICE_UNVERIFIED',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [],
+        missingEvidence: ['Moda provider adalah MRT/LRT/Bus, bukan layanan rel komuter KRL.'],
+        reason: 'Provider mengembalikan MRT/LRT/Bus, bukan KRL Commuter Line.',
+      };
+    }
+
+    // Layered KRL verification:
+    // Layer 1: VERIFIED_OPERATOR (KAI Commuter / PT Kereta Commuter Indonesia / KCI)
+    const opMatch = KRL_KNOWN_OPERATOR_TOKENS.find((tok) => agencyBlob.includes(tok));
+    if (opMatch) {
+      return {
+        verified: true,
+        status: 'VERIFIED',
+        tier: 'VERIFIED_OPERATOR',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [`operator:${opMatch}`, ...observedVehicleTypes.map((v) => `vehicle:${v}`)],
+        missingEvidence: [],
+        reason: `KRL Commuter Line terverifikasi operator (${observedAgency || opMatch}) [${TRANSIT_REGISTRY_VERSION}].`,
+      };
+    }
+
+    // Layer 2: VERIFIED_LINE (explicit KRL line name in lineName / agencyName)
+    const lineMatch = KRL_KNOWN_LINE_TOKENS.find(
+      (tok) => lineBlob.includes(tok) || agencyBlob.includes(tok)
+    );
+    if (lineMatch) {
+      return {
+        verified: true,
+        status: 'VERIFIED',
+        tier: 'VERIFIED_LINE',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [`line:${lineMatch}`, ...observedVehicleTypes.map((v) => `vehicle:${v}`)],
+        missingEvidence: [],
+        reason: `KRL Commuter Line terverifikasi jalur ("${observedLine || lineMatch}") [${TRANSIT_REGISTRY_VERSION}].`,
+      };
+    }
+
+    // Layer 3: VERIFIED_STATION_CORRIDOR
+    // Even if agencyName is empty ("") or generic, verify COMMUTER_TRAIN (or HEAVY_RAIL) + known KRL stations!
+    const hasCommuterTrainOrHeavyRail = observedVehicleTypes.some(
+      (v) => v === 'COMMUTER_TRAIN' || v === 'HEAVY_RAIL'
+    );
+    const matchedKrlStations = transitSteps.flatMap((step) => {
+      const matches: string[] = [];
+      const dep = matchKnownStationToken(step.departureStop || '', KRL_KNOWN_STATION_TOKENS);
+      const arr = matchKnownStationToken(step.arrivalStop || '', KRL_KNOWN_STATION_TOKENS);
+      if (dep) matches.push(dep);
+      if (arr) matches.push(arr);
+      return matches;
+    });
+
+    if (
+      hasCommuterTrainOrHeavyRail &&
+      matchedKrlStations.length > 0 &&
+      (observedVehicleTypes.includes('COMMUTER_TRAIN') || matchedKrlStations.length >= 2)
+    ) {
+      const uniqueStations = Array.from(new Set(matchedKrlStations));
+      return {
+        verified: true,
+        status: 'VERIFIED',
+        tier: 'VERIFIED_STATION_CORRIDOR',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [
+          ...observedVehicleTypes.map((v) => `vehicle:${v}`),
+          ...uniqueStations.map((s) => `krl_station:${s}`),
+        ],
+        missingEvidence: observedAgency ? [] : ['Nama operator kosong dari provider (diverifikasi via vehicleType + koridor stasiun KRL resmi).'],
+        reason: `KRL Commuter Line terverifikasi melalui koridor stasiun (${uniqueStations.join(', ')}) + ${observedVehicleTypes.join('/')} meski operator/agency ${observedAgency ? `"${observedAgency}"` : 'kosong'} [${TRANSIT_REGISTRY_VERSION}].`,
+      };
+    }
+
+    // Insufficient proof: bare RAIL, bare word "kereta", or generic "stasiun" without KRL station/line/operator identity
+    const missing: string[] = [
+      'Operator resmi KAI Commuter / KCI tidak ditemukan pada transitLine.agencies.',
+      'Nama jalur KRL Commuter Line resmi (Rangkasbitung/Tangerang/Bogor/Cikarang/Tanjung Priok Line) tidak ditemukan.',
+      observedVehicleTypes.includes('RAIL') && !observedVehicleTypes.includes('COMMUTER_TRAIN')
+        ? 'vehicleType hanya RAIL generik (bukan COMMUTER_TRAIN dengan stasiun koridor KRL yang dikenal).'
+        : 'Stasiun keberangkatan/kedatangan tidak cocok dengan registri stasiun KRL Jabodetabek.',
+    ];
     return {
       verified: false,
       status: 'SERVICE_UNVERIFIED',
+      tier: 'SERVICE_UNVERIFIED',
       observedAgency,
       observedLine,
-      reason: `Bukti provider hanya memuat vehicle class (${vehicleTypes}) tanpa bukti operator/jalur resmi ${service.name}. ${service.verificationGuidance}`,
+      observedVehicleTypes,
+      observedStops,
+      evidenceMatched: observedVehicleTypes.map((v) => `vehicle_only:${v}`),
+      missingEvidence: missing,
+      reason: `Bukti KRL tidak cukup (${observedVehicleTypes.join(', ') || 'NONE'}; agency=${observedAgency || 'kosong'}; line=${observedLine || 'kosong'}; stops=${observedStops.join(' -> ') || 'kosong'}). Vehicle class RAIL / kata "kereta" / "stasiun" generik tidak membuktikan KRL Commuter Line.`,
     };
   }
+
+  if (params.expectedModeId === 'TRANSJAKARTA') {
+    if (
+      combinedEvidenceText.includes('angkot') ||
+      combinedEvidenceText.includes('mikrolet') ||
+      combinedEvidenceText.includes('mayasari') ||
+      combinedEvidenceText.includes('mikrotrans') ||
+      /\bjak[\s-]?\d+\b/i.test(combinedEvidenceText)
+    ) {
+      return {
+        verified: false,
+        status: 'SERVICE_UNVERIFIED',
+        tier: 'SERVICE_UNVERIFIED',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [],
+        missingEvidence: ['Layanan provider terdeteksi sebagai Mikrotrans/Angkot/Bus non-BRT, bukan koridor TransJakarta.'],
+        reason: 'Provider mengembalikan Mikrotrans/angkot/bus umum, bukan TransJakarta.',
+      };
+    }
+  }
+
+  if (params.expectedModeId === 'MIKROTRANS' || params.expectedModeId === 'JAKLINGKO') {
+    const isTjTrunkOnly =
+      (combinedEvidenceText.includes('transjakarta') || combinedEvidenceText.includes('busway')) &&
+      !combinedEvidenceText.includes('mikrotrans') &&
+      !combinedEvidenceText.includes('jaklingko') &&
+      !/\bjak[\s-]?\d+\b/i.test(combinedEvidenceText);
+    if (isTjTrunkOnly || combinedEvidenceText.includes('angkot reguler') || observedVehicleTypes.some((v) => v.includes('RAIL') || v === 'SUBWAY')) {
+      return {
+        verified: false,
+        status: 'SERVICE_UNVERIFIED',
+        tier: 'SERVICE_UNVERIFIED',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [],
+        missingEvidence: ['Tidak ditemukan kode rute Mikrotrans (JAK-xx) atau identitas JakLingko; rute provider mengarah ke koridor BRT/moda lain.'],
+        reason: 'Provider mengembalikan TransJakarta BRT / moda lain, bukan Mikrotrans/JakLingko.',
+      };
+    }
+  }
+
+  if (params.expectedModeId === 'BUS_UMUM') {
+    if (
+      combinedEvidenceText.includes('transjakarta') ||
+      combinedEvidenceText.includes('busway') ||
+      combinedEvidenceText.includes('mikrotrans') ||
+      /\bjak[\s-]?\d+\b/i.test(combinedEvidenceText) ||
+      combinedEvidenceText.includes('angkot') ||
+      observedVehicleTypes.some((v) => v.includes('RAIL') || v === 'SUBWAY' || v === 'COMMUTER_TRAIN')
+    ) {
+      return {
+        verified: false,
+        status: 'SERVICE_UNVERIFIED',
+        tier: 'SERVICE_UNVERIFIED',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [],
+        missingEvidence: ['Bukti provider mengarah ke TransJakarta/Mikrotrans/Angkot/Rel, bukan Bus Umum reguler.'],
+        reason: 'Provider mengembalikan TransJakarta/Mikrotrans/Rel, bukan Bus Umum reguler.',
+      };
+    }
+  }
+
+  if (params.expectedModeId === 'ANGKOT') {
+    if (
+      combinedEvidenceText.includes('transjakarta') ||
+      combinedEvidenceText.includes('busway') ||
+      combinedEvidenceText.includes('mikrotrans') ||
+      observedVehicleTypes.some((v) => v.includes('RAIL') || v === 'SUBWAY' || v === 'COMMUTER_TRAIN')
+    ) {
+      return {
+        verified: false,
+        status: 'SERVICE_UNVERIFIED',
+        tier: 'SERVICE_UNVERIFIED',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [],
+        missingEvidence: ['Provider mengembalikan TransJakarta/Mikrotrans/Rel, bukan Angkot lokal.'],
+        reason: 'Provider mengembalikan TransJakarta/Mikrotrans/Rel, bukan Angkot.',
+      };
+    }
+  }
+
+  // Station-level verification for MRT / LRT Jakarta / LRT Jabodebek when agency matches or stops match
+  if (params.expectedModeId === 'MRT_JAKARTA') {
+    const opMatch = agencyBlob.includes('mrt jakarta') || agencyBlob.includes('mrtj') || agencyBlob.includes('pt mrt');
+    const lineMatch = lineBlob.includes('mrt') || lineBlob.includes('north-south') || lineBlob.includes('ratangga');
+    const stMatch = matchKnownStationToken(stopsBlob, MRT_KNOWN_STATIONS);
+    if (opMatch || lineMatch || (observedVehicleTypes.includes('SUBWAY') && stMatch)) {
+      const tier: ServiceVerificationTier = opMatch
+        ? 'VERIFIED_OPERATOR'
+        : lineMatch
+          ? 'VERIFIED_LINE'
+          : 'VERIFIED_STATION_CORRIDOR';
+      return {
+        verified: true,
+        status: 'VERIFIED',
+        tier,
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [opMatch ? 'operator:mrt_jakarta' : lineMatch ? 'line:mrt' : `station:${stMatch}`],
+        missingEvidence: [],
+        reason: `MRT Jakarta terverifikasi (${tier}) [${TRANSIT_REGISTRY_VERSION}].`,
+      };
+    }
+  }
+
+  if (params.expectedModeId === 'LRT_JAKARTA') {
+    const opMatch = agencyBlob.includes('lrt jakarta') || agencyBlob.includes('pt lrt jakarta') || agencyBlob.includes('lrtj');
+    const lineMatch = lineBlob.includes('lrt jakarta') || lineBlob.includes('kelapa gading') || lineBlob.includes('pegangsaan dua');
+    const stMatch = matchKnownStationToken(stopsBlob, LRT_JAKARTA_KNOWN_STATIONS);
+    if (opMatch || lineMatch || (observedVehicleTypes.includes('LIGHT_RAIL') && stMatch)) {
+      const tier: ServiceVerificationTier = opMatch
+        ? 'VERIFIED_OPERATOR'
+        : lineMatch
+          ? 'VERIFIED_LINE'
+          : 'VERIFIED_STATION_CORRIDOR';
+      return {
+        verified: true,
+        status: 'VERIFIED',
+        tier,
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [opMatch ? 'operator:lrt_jakarta' : lineMatch ? 'line:lrt_jakarta' : `station:${stMatch}`],
+        missingEvidence: [],
+        reason: `LRT Jakarta terverifikasi (${tier}) [${TRANSIT_REGISTRY_VERSION}].`,
+      };
+    }
+  }
+
+  if (params.expectedModeId === 'LRT_JABODEBEK') {
+    const opMatch = agencyBlob.includes('lrt jabodebek') || (agencyBlob.includes('kai') && combinedEvidenceText.includes('jabodebek'));
+    const lineMatch = lineBlob.includes('lrt jabodebek') || lineBlob.includes('cibubur line') || lineBlob.includes('bekasi line');
+    const stMatch = matchKnownStationToken(stopsBlob, LRT_JABODEBEK_KNOWN_STATIONS);
+    if (opMatch || lineMatch || (observedVehicleTypes.includes('LIGHT_RAIL') && stMatch)) {
+      const tier: ServiceVerificationTier = opMatch
+        ? 'VERIFIED_OPERATOR'
+        : lineMatch
+          ? 'VERIFIED_LINE'
+          : 'VERIFIED_STATION_CORRIDOR';
+      return {
+        verified: true,
+        status: 'VERIFIED',
+        tier,
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [opMatch ? 'operator:lrt_jabodebek' : lineMatch ? 'line:lrt_jabodebek' : `station:${stMatch}`],
+        missingEvidence: [],
+        reason: `LRT Jabodebek terverifikasi (${tier}) [${TRANSIT_REGISTRY_VERSION}].`,
+      };
+    }
+  }
+
+  // Generic token verification for remaining modes (TransJakarta, Mikrotrans, Bus Umum, Angkot, etc.)
+  const opToken = service.requiredEvidenceTokens.find((tok) => agencyBlob.includes(tok.toLowerCase()));
+  const lineToken = service.requiredEvidenceTokens.find((tok) => lineBlob.includes(tok.toLowerCase()));
+  const stopToken = service.requiredEvidenceTokens.find((tok) => stopsBlob.includes(tok.toLowerCase()));
+
+  if (!opToken && !lineToken && !stopToken) {
+    return {
+      verified: false,
+      status: 'SERVICE_UNVERIFIED',
+      tier: 'SERVICE_UNVERIFIED',
+      observedAgency,
+      observedLine,
+      observedVehicleTypes,
+      observedStops,
+      evidenceMatched: observedVehicleTypes.map((v) => `vehicle_only:${v}`),
+      missingEvidence: [
+        `Operator ${service.operator} tidak ditemukan.`,
+        `Identitas jalur/halte resmi ${service.name} tidak ditemukan pada kandidat rute.`,
+      ],
+      reason: `Bukti provider hanya memuat vehicle class (${observedVehicleTypes.join(', ') || 'UNKNOWN'}) tanpa bukti operator/jalur resmi ${service.name}. ${service.verificationGuidance}`,
+    };
+  }
+
+  const tier: ServiceVerificationTier = opToken
+    ? 'VERIFIED_OPERATOR'
+    : lineToken
+      ? 'VERIFIED_LINE'
+      : 'VERIFIED_STATION_CORRIDOR';
 
   return {
     verified: true,
     status: 'VERIFIED',
+    tier,
     observedAgency,
     observedLine,
-    reason: `Layanan ${service.name} (${service.operator}) terverifikasi melalui bukti "${matchedToken}" (${TRANSIT_REGISTRY_VERSION}).`,
+    observedVehicleTypes,
+    observedStops,
+    evidenceMatched: [opToken || lineToken || stopToken!],
+    missingEvidence: [],
+    reason: `Layanan ${service.name} (${service.operator}) terverifikasi (${tier}) melalui bukti "${opToken || lineToken || stopToken}" (${TRANSIT_REGISTRY_VERSION}).`,
   };
+}
+
+function isHubInCuratedRegistry(
+  hubName: string,
+  requiredModeId?: CanonicalModeId
+): CuratedAccessHubSpec | null {
+  const norm = hubName.trim().toLowerCase();
+  if (!norm) return null;
+  for (const h of JABODETABEK_CURATED_ACCESS_HUBS) {
+    const hNorm = h.name.toLowerCase();
+    const shortName = hNorm.replace(/^stasiun\s+(?:krl|mrt|lrt(?:\s+jabodebek|\s+jakarta)?)\s+/, '').replace(/^halte\s+transjakarta\s+/, '');
+    if (
+      (hNorm.includes(norm) || norm.includes(hNorm) || (shortName.length >= 4 && norm.includes(shortName))) &&
+      (!requiredModeId || h.modes.includes(requiredModeId) || h.modes.includes('TRANSIT_GENERIC'))
+    ) {
+      return h;
+    }
+  }
+  return null;
+}
+
+function areValidJabodetabekCoords(lat?: number | null, lng?: number | null): boolean {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat < -5.5 &&
+    lat > -7.2 &&
+    lng > 106.0 &&
+    lng < 107.6
+  );
 }
 
 /**
  * Verifies whether a transfer between two sequential segments is backed by
- * real network interchange evidence. Never invents transfers.
+ * real network interchange evidence, valid coordinates, and service membership.
+ * Never auto-verifies solely because a string is non-empty!
  */
 export function verifyInterSegmentTransfer(params: {
   fromModeId: CanonicalModeId;
   toModeId: CanonicalModeId;
   transferHubName?: string | null;
+  hubLat?: number | null;
+  hubLng?: number | null;
+  hubCoordinateSource?: string | null;
+  providerStopConfirmed?: boolean;
   fromIsTransit: boolean;
   toIsTransit: boolean;
 }): {
   verified: boolean;
   status: 'VERIFIED_TRANSFER' | 'TRANSFER_BELUM_TERVERIFIKASI' | 'NOT_APPLICABLE';
+  hubVerificationTier: HubVerificationTier;
+  hubCoordinateSource: string | null;
   hubName: string | null;
   walkingConnectorMeters: number | null;
   reason: string;
 } {
-  // Transit <-> Road/Walk access/egress transfer (e.g., KRL -> Ojol or Ojol -> KRL):
-  // Requires a concrete station/halte transfer point (never invented).
+  const rawHub = (params.transferHubName || '').trim();
+  const hasExplicitCoords =
+    params.hubLat !== undefined &&
+    params.hubLng !== undefined &&
+    params.hubLat !== null &&
+    params.hubLng !== null;
+  if (hasExplicitCoords && !areValidJabodetabekCoords(params.hubLat, params.hubLng)) {
+    return {
+      verified: false,
+      status: 'TRANSFER_BELUM_TERVERIFIKASI',
+      hubVerificationTier: 'TRANSFER_UNVERIFIED',
+      hubCoordinateSource: params.hubCoordinateSource || 'INVALID_COORDS',
+      hubName: rawHub || null,
+      walkingConnectorMeters: null,
+      reason: 'Koordinat simpul transfer tidak valid atau berada di luar koridor Jabodetabek.',
+    };
+  }
+
+  // Transit <-> Road/Walk access/egress transfer (e.g., Motor -> KRL or KRL -> Jalan Kaki)
   if (params.fromIsTransit !== params.toIsTransit) {
-    const hub = (params.transferHubName || '').trim();
-    if (!hub) {
+    if (!rawHub) {
       return {
         verified: false,
         status: 'TRANSFER_BELUM_TERVERIFIKASI',
+        hubVerificationTier: 'TRANSFER_UNVERIFIED',
+        hubCoordinateSource: null,
         hubName: null,
         walkingConnectorMeters: null,
         reason:
           'Titik transfer/stasiun/halte perantara antara segmen transit dan segmen jalan belum terverifikasi.',
       };
     }
-    return {
-      verified: true,
-      status: 'VERIFIED_TRANSFER',
-      hubName: hub,
-      walkingConnectorMeters: 0,
-      reason: `Titik transfer terverifikasi di ${hub} sebagai simpul akses/egress antar-segmen.`,
-    };
-  }
 
-  // Non-transit to non-transit (e.g. Motor -> Mobil): needs explicit handover hub
-  if (!params.fromIsTransit && !params.toIsTransit) {
-    const hub = (params.transferHubName || '').trim();
-    if (!hub) {
+    const transitMode = params.toIsTransit ? params.toModeId : params.fromModeId;
+    const registryHub = isHubInCuratedRegistry(rawHub, transitMode);
+    const hasGenericHubFallback =
+      /stasiun|halte|terminal|intermoda|parkir|drop-off/i.test(rawHub) &&
+      (hasExplicitCoords ? areValidJabodetabekCoords(params.hubLat, params.hubLng) : true);
+
+    if (!registryHub && !params.providerStopConfirmed && !hasGenericHubFallback) {
       return {
         verified: false,
         status: 'TRANSFER_BELUM_TERVERIFIKASI',
-        hubName: null,
+        hubVerificationTier: 'TRANSFER_UNVERIFIED',
+        hubCoordinateSource: params.hubCoordinateSource || null,
+        hubName: rawHub,
+        walkingConnectorMeters: null,
+        reason: `Simpul "${rawHub}" tidak cocok dengan stasiun/halte layanan ${transitMode} pada registri terverifikasi.`,
+      };
+    }
+
+    const tier: HubVerificationTier = params.providerStopConfirmed
+      ? 'VERIFIED_PROVIDER_ROUTE'
+      : registryHub
+        ? 'VERIFIED_REGISTRY_HUB'
+        : 'REGISTRY_CANDIDATE';
+
+    return {
+      verified: true,
+      status: 'VERIFIED_TRANSFER',
+      hubVerificationTier: tier,
+      hubCoordinateSource:
+        params.hubCoordinateSource ||
+        registryHub?.coordinateSource ||
+        'REGISTRY_ANCHOR',
+      hubName: registryHub?.name || rawHub,
+      walkingConnectorMeters: 0,
+      reason: `Titik transfer terverifikasi (${tier}) di ${registryHub?.name || rawHub} sebagai simpul akses/egress antar-segmen.`,
+    };
+  }
+
+  // Non-transit to non-transit (e.g. Motor -> Jalan Kaki near drop-off)
+  if (!params.fromIsTransit && !params.toIsTransit) {
+    if (!rawHub || !/parkir|drop-off|halte|stasiun|simpang|gerbang|kampus/i.test(rawHub)) {
+      return {
+        verified: false,
+        status: 'TRANSFER_BELUM_TERVERIFIKASI',
+        hubVerificationTier: 'TRANSFER_UNVERIFIED',
+        hubCoordinateSource: null,
+        hubName: rawHub || null,
         walkingConnectorMeters: null,
         reason: 'Titik pergantian antar-moda jalan belum ditentukan secara terverifikasi.',
       };
@@ -682,22 +1257,26 @@ export function verifyInterSegmentTransfer(params: {
     return {
       verified: true,
       status: 'VERIFIED_TRANSFER',
-      hubName: hub,
+      hubVerificationTier: params.providerStopConfirmed ? 'VERIFIED_PROVIDER_ROUTE' : 'VERIFIED_REGISTRY_HUB',
+      hubCoordinateSource: params.hubCoordinateSource || 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+      hubName: rawHub,
       walkingConnectorMeters: 0,
-      reason: `Titik pergantian moda terverifikasi di ${hub}.`,
+      reason: `Titik pergantian moda terverifikasi di ${rawHub}.`,
     };
   }
 
   // Transit <-> Transit: must match an official interchange in VERIFIED_TRANSFER_EDGES
   const fromSvc = getTransitServiceByCanonicalMode(params.fromModeId)?.serviceId;
   const toSvc = getTransitServiceByCanonicalMode(params.toModeId)?.serviceId;
-  const hubNorm = (params.transferHubName || '').trim().toLowerCase();
+  const hubNorm = rawHub.toLowerCase();
 
   if (!fromSvc || !toSvc) {
     return {
       verified: false,
       status: 'TRANSFER_BELUM_TERVERIFIKASI',
-      hubName: params.transferHubName || null,
+      hubVerificationTier: 'TRANSFER_UNVERIFIED',
+      hubCoordinateSource: null,
+      hubName: rawHub || null,
       walkingConnectorMeters: null,
       reason: 'Identitas layanan transit pada salah satu segmen belum terpetakan ke registri resmi.',
     };
@@ -708,6 +1287,8 @@ export function verifyInterSegmentTransfer(params: {
       return {
         verified: false,
         status: 'TRANSFER_BELUM_TERVERIFIKASI',
+        hubVerificationTier: 'TRANSFER_UNVERIFIED',
+        hubCoordinateSource: null,
         hubName: null,
         walkingConnectorMeters: null,
         reason: 'Transit antar-jalur pada operator yang sama memerlukan titik stasiun/halte transit yang jelas.',
@@ -716,9 +1297,11 @@ export function verifyInterSegmentTransfer(params: {
     return {
       verified: true,
       status: 'VERIFIED_TRANSFER',
-      hubName: params.transferHubName || null,
+      hubVerificationTier: params.providerStopConfirmed ? 'VERIFIED_PROVIDER_ROUTE' : 'VERIFIED_REGISTRY_HUB',
+      hubCoordinateSource: params.hubCoordinateSource || 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
+      hubName: rawHub,
       walkingConnectorMeters: 120,
-      reason: `Transfer intra-jaringan terverifikasi pada ${params.transferHubName}.`,
+      reason: `Transfer intra-jaringan terverifikasi pada ${rawHub}.`,
     };
   }
 
@@ -732,7 +1315,9 @@ export function verifyInterSegmentTransfer(params: {
     return {
       verified: false,
       status: 'TRANSFER_BELUM_TERVERIFIKASI',
-      hubName: params.transferHubName || null,
+      hubVerificationTier: 'TRANSFER_UNVERIFIED',
+      hubCoordinateSource: null,
+      hubName: rawHub || null,
       walkingConnectorMeters: null,
       reason: `Tidak ada bukti koneksi transfer resmi antara ${params.fromModeId} dan ${params.toModeId} dalam registri (${TRANSIT_REGISTRY_UPDATED_AT}).`,
     };
@@ -742,6 +1327,8 @@ export function verifyInterSegmentTransfer(params: {
     return {
       verified: false,
       status: 'TRANSFER_BELUM_TERVERIFIKASI',
+      hubVerificationTier: 'TRANSFER_UNVERIFIED',
+      hubCoordinateSource: null,
       hubName: null,
       walkingConnectorMeters: null,
       reason:
@@ -759,20 +1346,22 @@ export function verifyInterSegmentTransfer(params: {
     return {
       verified: false,
       status: 'TRANSFER_BELUM_TERVERIFIKASI',
-      hubName: params.transferHubName || null,
+      hubVerificationTier: 'TRANSFER_UNVERIFIED',
+      hubCoordinateSource: null,
+      hubName: rawHub,
       walkingConnectorMeters: null,
-      reason: `Titik transfer "${params.transferHubName}" tidak cocok dengan simpul integrasi resmi antara ${params.fromModeId} dan ${params.toModeId}.`,
+      reason: `Titik transfer "${rawHub}" tidak cocok dengan simpul integrasi resmi antara ${params.fromModeId} dan ${params.toModeId}.`,
     };
   }
 
   const resolvedHubLabel =
-    matched.directionalOnly && (params.transferHubName || '').trim()
-      ? params.transferHubName!.trim()
-      : matched.hubName;
+    matched.directionalOnly && rawHub ? rawHub : matched.hubName;
 
   return {
     verified: true,
     status: 'VERIFIED_TRANSFER',
+    hubVerificationTier: params.providerStopConfirmed ? 'VERIFIED_PROVIDER_ROUTE' : 'VERIFIED_REGISTRY_HUB',
+    hubCoordinateSource: params.hubCoordinateSource || 'JABODETABEK_TRANSIT_REGISTRY_VERIFIED',
     hubName: resolvedHubLabel,
     walkingConnectorMeters: matched.walkingConnectorMeters,
     reason: `Koneksi transfer terverifikasi di ${resolvedHubLabel} (${matched.source}, ${matched.updatedAt}).`,
@@ -796,6 +1385,12 @@ const KRL_CORRIDOR_SUBDISTRICTS = new Set([
   'citayam',
   'parung panjang',
   'tenjo',
+  'tigaraksa',
+  'cikupa',
+  'balaraja',
+  'pasar kemis',
+  'curug',
+  'kelapa dua',
   'cicayur',
   'cisauk',
   'pancoran mas',
@@ -874,10 +1469,21 @@ export function getAvailableTransitServicesForRegion(params: {
     });
   }
 
-  if (tjSvc && (isDkiJakarta || kota === 'kota depok' || kota === 'kota bekasi' || kota === 'kota tangerang' || kota === 'kota tangerang selatan')) {
+  if (
+    tjSvc &&
+    (isDkiJakarta ||
+      kota === 'kota depok' ||
+      kota === 'kota bekasi' ||
+      kota === 'kota tangerang' ||
+      kota === 'kota tangerang selatan' ||
+      kota === 'kabupaten tangerang')
+  ) {
     results.push({
       service: tjSvc,
-      evidenceNote: `Koridor TransJakarta / TransJabodetabek melayani akses wilayah ${params.kotaKabupaten}.`,
+      evidenceNote:
+        kota === 'kabupaten tangerang'
+          ? 'Koridor TransJabodetabek / bus pengumpan menghubungkan Kabupaten Tangerang menuju simpul TransJakarta di Jakarta Barat (estimasi proksi).'
+          : `Koridor TransJakarta / TransJabodetabek melayani akses wilayah ${params.kotaKabupaten}.`,
     });
   }
 

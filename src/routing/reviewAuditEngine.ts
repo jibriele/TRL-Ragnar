@@ -171,6 +171,7 @@ function classifyRouteGroupAudit(
     (result.status === 'SERVICE_UNVERIFIED' ||
       result.status === 'TRANSFER_BELUM_TERVERIFIKASI' ||
       result.status === 'OUTLIER_JARAK' ||
+      result.status === 'PARTIAL_RESULT' ||
       result.status === 'INCOMPLETE' ||
       result.status === 'MODE_TIDAK_TERSEDIA')
   ) {
@@ -181,8 +182,10 @@ function classifyRouteGroupAudit(
       result.status === 'TRANSFER_BELUM_TERVERIFIKASI'
         ? 'Tetapkan simpul transfer resmi (halte/stasiun) yang menghubungkan antar-moda, atau verifikasi segmen secara manual.'
         : result.status === 'OUTLIER_JARAK'
-          ? 'Periksa Place ID & koordinat titik asal pada Google Maps (kemungkinan titik salah wilayah/homonim).'
-          : 'Verifikasi bukti layanan operator/koridor atau cek ketersediaan rute di Google Maps Routes API.';
+          ? 'Periksa integritas Place ID, koordinat titik asal, atau konsistensi penjumlahan segmen pada Google Maps.'
+          : result.status === 'PARTIAL_RESULT'
+            ? 'Segmen yang sudah selesai tersimpan aman; lanjutkan ulang untuk melengkapi segmen berikutnya.'
+            : 'Verifikasi bukti layanan operator/koridor atau cek ketersediaan rute di Google Maps Routes API.';
   } else if (mode.decisionCategory === 'INFERRED') {
     decisionCategoryCode = 'D_INFERRED_MODE';
     if (seedMatch?.hit && seedMatch.routeResult && isOfficialValidStatus(seedMatch.routeResult.status)) {
