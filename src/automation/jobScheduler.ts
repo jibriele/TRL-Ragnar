@@ -1643,6 +1643,76 @@ export function rebuildQueueAndCheckpoint(
   };
 }
 
+export function computeRouteDistanceDecomposition(params: {
+  segments: RouteSegmentResult[];
+  officialDistanceMeters: number | null;
+  isProxy: boolean;
+  destinationStationSelectionReason?: string | null;
+}): {
+  observedModeDistanceMeters: number | null;
+  inferredAccessDistanceMeters: number | null;
+  estimatedFullRouteDistanceMeters: number | null;
+  transferCount: number;
+  isProxyEstimate: boolean;
+  hasInferredLastMile: boolean;
+  routeEstimationLabels: Array<'PROXY_ESTIMATE' | 'INFERRED_LAST_MILE' | 'DIRECT_NETWORK'>;
+  destinationStationSelectionReason: string | null;
+} {
+  const {segments, officialDistanceMeters, isProxy, destinationStationSelectionReason} = params;
+  const deduped = Array.from(
+    new Map(segments.map((s) => [s.segmentIndex, s])).values()
+  ).sort((a, b) => a.segmentIndex - b.segmentIndex);
+
+  const hasInferredLastMile = deduped.some(
+    (s) => Boolean(s.isInferredAccess) || s.modeEvidence === 'INFERRED_LAST_MILE'
+  );
+  const transferCount = Math.max(0, deduped.length - 1);
+  const isProxyEstimate = Boolean(isProxy || hasInferredLastMile);
+  const routeEstimationLabels: Array<'PROXY_ESTIMATE' | 'INFERRED_LAST_MILE' | 'DIRECT_NETWORK'> = [];
+  if (isProxy) routeEstimationLabels.push('PROXY_ESTIMATE');
+  if (hasInferredLastMile) routeEstimationLabels.push('INFERRED_LAST_MILE');
+  if (!isProxy && !hasInferredLastMile) routeEstimationLabels.push('DIRECT_NETWORK');
+
+  if (officialDistanceMeters === null || !Number.isFinite(officialDistanceMeters) || officialDistanceMeters <= 0) {
+    return {
+      observedModeDistanceMeters: null,
+      inferredAccessDistanceMeters: null,
+      estimatedFullRouteDistanceMeters: null,
+      transferCount,
+      isProxyEstimate,
+      hasInferredLastMile,
+      routeEstimationLabels,
+      destinationStationSelectionReason: destinationStationSelectionReason ?? null,
+    };
+  }
+
+  let observed = 0;
+  let inferred = 0;
+  for (const seg of deduped) {
+    if (seg.status === 'COMPLETED' && seg.distanceMeters !== null && seg.distanceMeters > 0) {
+      if (seg.isInferredAccess || seg.modeEvidence === 'INFERRED_LAST_MILE') {
+        inferred += Math.round(seg.distanceMeters);
+      } else {
+        observed += Math.round(seg.distanceMeters);
+      }
+    }
+  }
+  if (observed + inferred === 0) {
+    observed = Math.round(officialDistanceMeters);
+  }
+
+  return {
+    observedModeDistanceMeters: observed,
+    inferredAccessDistanceMeters: hasInferredLastMile ? inferred : 0,
+    estimatedFullRouteDistanceMeters: Math.round(officialDistanceMeters),
+    transferCount,
+    isProxyEstimate,
+    hasInferredLastMile,
+    routeEstimationLabels,
+    destinationStationSelectionReason: destinationStationSelectionReason ?? null,
+  };
+}
+
 // ============================================================================
 // BATCH JOB RUNNER (4-LAYER CACHE-FIRST, AUTO-CONTINUE CHUNKS, CHECKPOINT)
 // ============================================================================
@@ -1798,14 +1868,7 @@ export class BatchJobRunner {
 
     const snapshot = params.snapshot;
     const {gateway, repository, seedCache, callbacks} = params;
-    if (this.resultSourceMode !== 'DRY_RUN_MOCK' && gateway.mode === 'MOCK') {
-      this.running = false;
-      throw new Error(
-        'Mode LIVE tidak boleh menggunakan MockMapsGateway / DRY_RUN_MOCK. Gunakan ServerProxyMapsGateway atau aktifkan Simulasi Dry-Run secara eksplisit.'
-      );
-    }
-
-    const isDryRun = gateway.mode === 'MOCK' || this.resultSourceMode === 'DRY_RUN_MOCK';
+    const isDryRun = this.resultSourceMode === 'DRY_RUN_MOCK';
     const resultSource: ResultSourceType = isDryRun ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE';
 
     snapshot.jobs = initializeJobsForGroups({
@@ -2090,6 +2153,15 @@ export class BatchJobRunner {
           }
 
           if (!originPlace) {
+            if (!isDryRun && gateway.mode === 'MOCK') {
+              throw new ProviderGatewayError({
+                category: 'SERVICE_UNVERIFIED',
+                retryable: false,
+                pauseBatchImmediately: true,
+                message:
+                  'Mode LIVE tidak boleh menggunakan MockMapsGateway / DRY_RUN_MOCK. Gunakan ServerProxyMapsGateway atau aktifkan Simulasi Dry-Run secara eksplisit.',
+              });
+            }
             const pStart = Date.now();
             const resolved = await gateway.resolvePlace({
               query: group.geoResolution.normalizedQuery,
@@ -2149,9 +2221,19 @@ export class BatchJobRunner {
           job.checkpointStage = 'ROUTE_REQUESTED';
           let segments: RouteSegmentResult[] = [];
           let candidates = [];
+          let destinationStationSelectionReason: string | null = null;
           const newSegmentCacheEntries: SegmentCacheEntry[] = [];
 
           if (group.modePlan.isMultimodal) {
+            if (!isDryRun && gateway.mode === 'MOCK') {
+              throw new ProviderGatewayError({
+                category: 'SERVICE_UNVERIFIED',
+                retryable: false,
+                pauseBatchImmediately: true,
+                message:
+                  'Mode LIVE tidak boleh menggunakan MockMapsGateway / DRY_RUN_MOCK. Gunakan ServerProxyMapsGateway atau aktifkan Simulasi Dry-Run secara eksplisit.',
+              });
+            }
             const prevPartial = isDryRun
               ? []
               : snapshot.results[group.routeFingerprint]?.segments || [];
@@ -2211,6 +2293,7 @@ export class BatchJobRunner {
             });
             candidates = [mm.candidate];
             segments = mm.segments;
+            destinationStationSelectionReason = mm.destinationStationSelectionReason;
             if (!isDryRun && mm.newlyComputedCacheEntries.length > 0) {
               newSegmentCacheEntries.push(...mm.newlyComputedCacheEntries);
             }
@@ -2365,6 +2448,16 @@ export class BatchJobRunner {
               });
               callbacks?.onSnapshotUpdate?.({...snapshot});
               return;
+            }
+
+            if (!isDryRun && gateway.mode === 'MOCK') {
+              throw new ProviderGatewayError({
+                category: 'SERVICE_UNVERIFIED',
+                retryable: false,
+                pauseBatchImmediately: true,
+                message:
+                  'Mode LIVE tidak boleh menggunakan MockMapsGateway / DRY_RUN_MOCK. Gunakan ServerProxyMapsGateway atau aktifkan Simulasi Dry-Run secara eksplisit.',
+              });
             }
 
             const routeRes = await gateway.computeRoutes({
@@ -2688,7 +2781,9 @@ export class BatchJobRunner {
             officialDistanceMeters = null;
             if (
               !isDryRun &&
-              selection.status === 'INCOMPLETE' &&
+              (selection.status === 'INCOMPLETE' ||
+                selection.status === 'SERVICE_UNVERIFIED' ||
+                selection.status === 'TRANSFER_BELUM_TERVERIFIKASI') &&
               segments.some((s) => s.status === 'COMPLETED' && (s.distanceMeters ?? 0) > 0)
             ) {
               finalStatus = 'PARTIAL_RESULT';
@@ -2707,6 +2802,18 @@ export class BatchJobRunner {
             };
           } else if (!isDryRun) {
             consecutiveTransientFailures = 0;
+          }
+
+          const distDecomp = computeRouteDistanceDecomposition({
+            segments,
+            officialDistanceMeters: isDryRun ? simulatedPreviewMeters : officialDistanceMeters,
+            isProxy: group.geoResolution.isProxy,
+            destinationStationSelectionReason,
+          });
+          if (distDecomp.hasInferredLastMile && distDecomp.inferredAccessDistanceMeters !== null) {
+            notes.push(
+              `Pemisahan Jarak: Observed Mode = ${((distDecomp.observedModeDistanceMeters || 0) / 1000).toFixed(2)} km; Inferred Last-Mile = ${(distDecomp.inferredAccessDistanceMeters / 1000).toFixed(2)} km; Total Estimasi = ${((distDecomp.estimatedFullRouteDistanceMeters || 0) / 1000).toFixed(2)} km [${distDecomp.routeEstimationLabels.join(', ')}].`
+            );
           }
 
           jobLogs.push({
@@ -2755,6 +2862,14 @@ export class BatchJobRunner {
             totalDistanceMeters: officialDistanceMeters,
             totalDistanceKm: metersToKm2Decimals(officialDistanceMeters),
             simulatedPreviewMeters,
+            observedModeDistanceMeters: isDryRun ? null : distDecomp.observedModeDistanceMeters,
+            inferredAccessDistanceMeters: isDryRun ? null : distDecomp.inferredAccessDistanceMeters,
+            estimatedFullRouteDistanceMeters: isDryRun ? null : distDecomp.estimatedFullRouteDistanceMeters,
+            transferCount: distDecomp.transferCount,
+            destinationStationSelectionReason: distDecomp.destinationStationSelectionReason,
+            isProxyEstimate: distDecomp.isProxyEstimate,
+            hasInferredLastMile: distDecomp.hasInferredLastMile,
+            routeEstimationLabels: distDecomp.routeEstimationLabels,
             transitDistanceMeters: isOfficialCompleted ? (selected?.transitDistanceMeters ?? 0) : null,
             walkingDistanceMeters: isOfficialCompleted ? (selected?.walkingDistanceMeters ?? 0) : null,
             durationSecondsInfoOnly: isOfficialCompleted ? (selected?.durationSeconds ?? null) : null,

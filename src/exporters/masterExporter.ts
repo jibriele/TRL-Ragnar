@@ -61,6 +61,12 @@ export const MASTER_OUTPUT_COLUMNS = [
   'Stasiun_Halte_Keberangkatan',
   'Stasiun_Halte_Kedatangan',
   'Status_Antrean',
+  'Observed_Mode_Distance_km',
+  'Inferred_Access_Distance_km',
+  'Estimated_Full_Route_Distance_km',
+  'Label_Estimasi_Rute',
+  'Jumlah_Transfer_Jaringan',
+  'Alasan_Pemilihan_Stasiun_Tujuan',
 ] as const;
 
 export interface MappedRespondentOutput {
@@ -151,6 +157,52 @@ export function resolveRowExportOutput(params: {
   const transitKm = hasValidNetworkDistance ? roundKm2(result!.transitDistanceMeters) : '';
   const walkKm = hasValidNetworkDistance ? roundKm2(result!.walkingDistanceMeters) : '';
   const durMin = hasValidNetworkDistance ? roundMinutes(result!.durationSecondsInfoOnly) : '';
+
+  const derivedObservedMeters = hasValidNetworkDistance
+    ? result!.observedModeDistanceMeters ??
+      result!.segments
+        .filter(
+          (s) =>
+            s.status === 'COMPLETED' &&
+            (s.distanceMeters ?? 0) > 0 &&
+            !s.isInferredAccess &&
+            s.modeEvidence !== 'INFERRED_LAST_MILE'
+        )
+        .reduce((acc, s) => acc + Math.round(s.distanceMeters || 0), 0)
+    : null;
+  const derivedInferredMeters = hasValidNetworkDistance
+    ? result!.inferredAccessDistanceMeters ??
+      result!.segments
+        .filter(
+          (s) =>
+            s.status === 'COMPLETED' &&
+            (s.distanceMeters ?? 0) > 0 &&
+            (Boolean(s.isInferredAccess) || s.modeEvidence === 'INFERRED_LAST_MILE')
+        )
+        .reduce((acc, s) => acc + Math.round(s.distanceMeters || 0), 0)
+    : null;
+  const observedKm: number | '' = hasValidNetworkDistance
+    ? derivedObservedMeters && derivedObservedMeters > 0
+      ? roundKm2(derivedObservedMeters)
+      : totalKm
+    : '';
+  const inferredKm: number | '' = hasValidNetworkDistance
+    ? derivedInferredMeters && derivedInferredMeters > 0
+      ? roundKm2(derivedInferredMeters)
+      : 0
+    : '';
+  const estimatedFullKm: number | '' = hasValidNetworkDistance ? totalKm : '';
+  const estimationLabels =
+    result?.routeEstimationLabels?.join(', ') ||
+    [
+      ...(row.geoResolution.isProxy ? ['PROXY_ESTIMATE'] : []),
+      ...(derivedInferredMeters && derivedInferredMeters > 0 ? ['INFERRED_LAST_MILE'] : []),
+    ].join(', ') ||
+    (hasValidNetworkDistance ? 'DIRECT_NETWORK' : '');
+  const transferCountVal: number | '' =
+    result && result.segments.length > 0
+      ? result.transferCount ?? Math.max(0, result.segments.length - 1)
+      : '';
 
   const proxyStatusLabel = row.geoResolution.isProxy
     ? `PROKSI (${row.geoResolution.precisionClass})`
@@ -266,6 +318,14 @@ export function resolveRowExportOutput(params: {
     Stasiun_Halte_Keberangkatan: scrubSensitiveText(departureHub),
     Stasiun_Halte_Kedatangan: scrubSensitiveText(arrivalHub),
     Status_Antrean: queueStatus,
+    Observed_Mode_Distance_km: observedKm,
+    Inferred_Access_Distance_km: inferredKm,
+    Estimated_Full_Route_Distance_km: estimatedFullKm,
+    Label_Estimasi_Rute: estimationLabels,
+    Jumlah_Transfer_Jaringan: transferCountVal,
+    Alasan_Pemilihan_Stasiun_Tujuan: scrubSensitiveText(
+      result?.destinationStationSelectionReason || ''
+    ),
   };
 
   return {
@@ -415,6 +475,9 @@ export function buildMasterResultWorkbook(
     'Jarak_Jalan_Kaki_km',
     'Jarak_Segmen_km',
     'Jarak_Garis_Lurus_Ref_km',
+    'Observed_Mode_Distance_km',
+    'Inferred_Access_Distance_km',
+    'Estimated_Full_Route_Distance_km',
   ]);
   const intCols = new Set([
     'Jarak_Total_m',
@@ -541,6 +604,10 @@ export function buildMasterResultWorkbook(
       'Jarak_Total_m',
       'Jarak_Garis_Lurus_Ref_km',
       'Rasio_Detour_Diagnostik',
+      'Observed_Mode_Distance_km',
+      'Inferred_Access_Distance_km',
+      'Estimated_Full_Route_Distance_km',
+      'Label_Estimasi_Rute',
       'Alasan_Keputusan',
     ],
   ];
@@ -560,6 +627,19 @@ export function buildMasterResultWorkbook(
       ? roundKm2(res.distanceValidation.straightLineMeters)
       : '';
     const detour = res?.distanceValidation?.detourRatio ?? '';
+
+    const groupObservedMeters = validDist
+      ? res!.observedModeDistanceMeters ??
+        res!.segments
+          .filter((s) => s.status === 'COMPLETED' && !s.isInferredAccess && s.modeEvidence !== 'INFERRED_LAST_MILE')
+          .reduce((a, s) => a + Math.round(s.distanceMeters || 0), 0)
+      : null;
+    const groupInferredMeters = validDist
+      ? res!.inferredAccessDistanceMeters ??
+        res!.segments
+          .filter((s) => s.status === 'COMPLETED' && (Boolean(s.isInferredAccess) || s.modeEvidence === 'INFERRED_LAST_MILE'))
+          .reduce((a, s) => a + Math.round(s.distanceMeters || 0), 0)
+      : null;
 
     const groupModePlan = hydrateModePlanIfLegacy(group.modePlan);
     detailRuteAoa.push([
@@ -591,6 +671,10 @@ export function buildMasterResultWorkbook(
       validDist ? Math.round(res!.totalDistanceMeters!) : '',
       slKm,
       detour,
+      validDist ? (groupObservedMeters ? roundKm2(groupObservedMeters) : roundKm2(res!.totalDistanceMeters)) : '',
+      validDist ? (groupInferredMeters ? roundKm2(groupInferredMeters) : 0) : '',
+      validDist ? roundKm2(res!.totalDistanceMeters) : '',
+      res?.routeEstimationLabels?.join(', ') || '',
       scrubSensitiveText(res?.humanReason || group.ineligibleReason || ''),
     ]);
   }
@@ -627,6 +711,10 @@ export function buildMasterResultWorkbook(
       'Verifikasi_Transfer',
       'Simpul_Transfer',
       'Status_Segmen',
+      'Mode_Bukti_Segmen',
+      'Metode_Verifikasi',
+      'ID_Jalur_KRL',
+      'Sumber_Bukti',
       'Catatan_Segmen',
     ],
   ];
@@ -684,7 +772,16 @@ export function buildMasterResultWorkbook(
         seg.transferVerificationStatus,
         seg.transferHubName || '',
         seg.status,
-        scrubSensitiveText(seg.errorMessage || seg.transferNote || ''),
+        seg.modeEvidence || (seg.isInferredAccess ? 'INFERRED_LAST_MILE' : 'REPORTED'),
+        seg.verificationMethod || seg.serviceVerificationTier || '',
+        seg.lineId || '',
+        seg.evidenceSource || '',
+        scrubSensitiveText(
+          seg.errorMessage ||
+            seg.lastMileDetails?.inferenceReason ||
+            seg.transferNote ||
+            ''
+        ),
       ]);
     }
   }

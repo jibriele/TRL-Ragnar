@@ -282,7 +282,8 @@ test('TEST 4 (M-002 + PARTIAL_RESULT): Kabupaten Tangerang TWO_WHEELER -> KRL co
   });
   const m002Res = mockOut.results[mockOut.rows[0].routeFingerprint];
   assert.equal(m002Res.status, 'BERHASIL_DENGAN_PROKSI');
-  assert.equal(m002Res.segments.length, 2);
+  assert.equal(m002Res.segments.length, 5);
+  assert.equal(m002Res.segments[4].modeEvidence, 'INFERRED_LAST_MILE');
   assert.ok((m002Res.totalDistanceMeters || 0) > 20000);
   assert.equal(mockOut.checkpoint?.queueCounts?.COMPLETED_PROXY_ESTIMATE, 1);
 

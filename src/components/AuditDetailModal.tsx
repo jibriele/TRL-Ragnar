@@ -97,11 +97,19 @@ export function AuditDetailModal({
           destinationLabel: seg.destinationLabel,
           destinationPlaceId: seg.destinationPlaceId || null,
           distanceMeters: seg.distanceMeters,
+          durationSeconds: seg.durationSeconds,
           serviceVerificationStatus: seg.serviceVerificationStatus,
           serviceVerificationTier: seg.serviceVerificationTier ?? null,
           serviceVerificationReason: seg.serviceVerificationReason ?? null,
           serviceVerificationEvidence: seg.serviceVerificationEvidence ?? [],
           serviceMissingEvidence: seg.serviceMissingEvidence ?? [],
+          verificationMethod: seg.verificationMethod ?? null,
+          evidenceSource: seg.evidenceSource ?? null,
+          lineId: seg.lineId ?? null,
+          stationIds: seg.stationIds ?? null,
+          modeEvidence: seg.modeEvidence ?? (seg.isInferredAccess ? 'INFERRED_LAST_MILE' : 'REPORTED'),
+          isInferredAccess: Boolean(seg.isInferredAccess),
+          lastMileDetails: seg.lastMileDetails ?? null,
           unverifiedCandidateEvidence: seg.unverifiedCandidateEvidence ?? [],
           transferVerificationStatus: seg.transferVerificationStatus,
           hubVerificationTier: seg.hubVerificationTier ?? null,
@@ -141,6 +149,7 @@ export function AuditDetailModal({
               : 'Simpul stasiun / halte akses',
           destinationPlaceId: null,
           distanceMeters: null,
+          durationSeconds: null as number | null,
           serviceVerificationStatus: ps.requiresServiceVerification
             ? ('SERVICE_UNVERIFIED' as const)
             : ('NOT_APPLICABLE' as const),
@@ -148,6 +157,13 @@ export function AuditDetailModal({
           serviceVerificationReason: null as string | null,
           serviceVerificationEvidence: [] as string[],
           serviceMissingEvidence: [] as string[],
+          verificationMethod: null as string | null,
+          evidenceSource: null as string | null,
+          lineId: null as string | null,
+          stationIds: null as string[] | null,
+          modeEvidence: 'REPORTED' as const,
+          isInferredAccess: false,
+          lastMileDetails: null as import('../domain/types').LastMileReconstructionDetails | null,
           unverifiedCandidateEvidence: [] as NonNullable<
             import('../domain/types').RouteSegmentResult['unverifiedCandidateEvidence']
           >,
@@ -320,6 +336,66 @@ export function AuditDetailModal({
               )}
             </div>
           </div>
+
+          {/* Observed vs Inferred Distance Separation & Destination Station Selection */}
+          {(result?.observedModeDistanceMeters !== undefined ||
+            result?.hasInferredLastMile ||
+            result?.destinationStationSelectionReason) && (
+            <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-display text-xs font-semibold text-slate-900">
+                  Pemisahan Jarak Moda Dilaporkan vs Akses Last-Mile &amp; Rekonstruksi Jaringan
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                  <span className="rounded border border-slate-300 bg-white px-2 py-0.5 text-slate-700">
+                    Transfer: {result?.transferCount ?? Math.max(0, displaySegments.length - 1)}x
+                  </span>
+                  {result?.isProxyEstimate && (
+                    <span className="rounded border border-amber-300 bg-amber-50 px-2 py-0.5 font-semibold text-amber-900">
+                      PROXY_ESTIMATE
+                    </span>
+                  )}
+                  {result?.hasInferredLastMile && (
+                    <span className="rounded border border-indigo-300 bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-900">
+                      INFERRED_LAST_MILE
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="rounded border border-slate-200 bg-white px-3 py-2">
+                  <div className="text-[10px] text-slate-500">Observed Mode Distance (Dilaporkan)</div>
+                  <div className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                    {outputFields.Observed_Mode_Distance_km !== ''
+                      ? `${Number(outputFields.Observed_Mode_Distance_km).toFixed(2)} km`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="rounded border border-slate-200 bg-white px-3 py-2">
+                  <div className="text-[10px] text-slate-500">Inferred Last-Mile Access</div>
+                  <div className="font-mono text-xs font-semibold text-indigo-900 tabular-nums">
+                    {outputFields.Inferred_Access_Distance_km !== ''
+                      ? `${Number(outputFields.Inferred_Access_Distance_km).toFixed(2)} km`
+                      : '0.00 km'}
+                  </div>
+                </div>
+                <div className="rounded border border-slate-200 bg-white px-3 py-2">
+                  <div className="text-[10px] text-slate-500">Total Estimated Full Route</div>
+                  <div className="font-mono text-xs font-semibold text-emerald-800 tabular-nums">
+                    {outputFields.Estimated_Full_Route_Distance_km !== ''
+                      ? `${Number(outputFields.Estimated_Full_Route_Distance_km).toFixed(2)} km`
+                      : '—'}
+                  </div>
+                </div>
+              </div>
+              {result?.destinationStationSelectionReason && (
+                <p className="text-[11px] leading-relaxed text-slate-700">
+                  <strong className="text-slate-900">Alasan Pemilihan Stasiun Tujuan KRL:</strong>{' '}
+                  {result.destinationStationSelectionReason}
+                </p>
+              )}
+            </div>
+          )}
 
           {/* 1. Full Mode Classification & Role Separation Panel */}
           <section className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/40 p-4">
@@ -553,12 +629,27 @@ export function AuditDetailModal({
                         <td className="px-3 py-2 font-mono text-slate-700">{seg.segmentIndex}</td>
                         <td className="px-3 py-2">
                           <div className="font-semibold text-slate-900">{seg.modeLabel}</div>
-                          <div className="text-[10px] text-slate-500">{seg.serviceCategory}</div>
+                          <div className="mt-0.5 flex flex-wrap gap-1">
+                            <span className="font-mono text-[10px] text-slate-500">{seg.serviceCategory}</span>
+                            {seg.modeEvidence === 'INFERRED_LAST_MILE' && (
+                              <span className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.2 font-mono text-[9px] font-semibold text-indigo-800">
+                                INFERRED_LAST_MILE
+                              </span>
+                            )}
+                            {seg.modeEvidence === 'INFERRED_TRANSFER' && (
+                              <span className="rounded border border-teal-200 bg-teal-50 px-1.5 py-0.2 font-mono text-[9px] font-semibold text-teal-800">
+                                TRANSFER_JARINGAN
+                              </span>
+                            )}
+                          </div>
                           {seg.agencyLabel && (
                             <div className="text-[10px] text-slate-500">Operator: {seg.agencyLabel}</div>
                           )}
                           {seg.lineNameObserved && (
                             <div className="text-[10px] text-slate-500">Jalur: {seg.lineNameObserved}</div>
+                          )}
+                          {seg.lineId && (
+                            <div className="font-mono text-[10px] text-slate-400">Line ID: {seg.lineId}</div>
                           )}
                           {seg.vehicleTypeObserved && (
                             <div className="font-mono text-[10px] text-slate-500">
@@ -567,7 +658,7 @@ export function AuditDetailModal({
                           )}
                           {seg.cacheHitSource && (
                             <div className="font-mono text-[10px] text-slate-400">
-                              Cache/Source: {seg.cacheHitSource}
+                              Sumber: {seg.cacheHitSource}
                             </div>
                           )}
                         </td>
@@ -593,16 +684,25 @@ export function AuditDetailModal({
                           )}
                         </td>
                         <td className="px-3 py-2 text-right font-mono font-medium tabular-nums text-slate-900">
-                          {seg.distanceMeters !== null
-                            ? (seg.distanceMeters / 1000).toFixed(2)
-                            : '—'}
+                          <div>
+                            {seg.distanceMeters !== null
+                              ? (seg.distanceMeters / 1000).toFixed(2)
+                              : '—'}
+                          </div>
+                          {seg.durationSeconds !== null && (
+                            <div className="text-[10px] font-normal text-slate-400">
+                              ~{(seg.durationSeconds / 60).toFixed(1)} mnt
+                            </div>
+                          )}
                         </td>
                         <td className="space-y-1 px-3 py-2 text-slate-600">
                           <div
                             className={
                               seg.serviceVerificationStatus === 'SERVICE_UNVERIFIED'
                                 ? 'font-medium text-amber-800'
-                                : undefined
+                                : seg.serviceVerificationTier === 'NETWORK_TOPOLOGY_VERIFIED'
+                                  ? 'font-medium text-teal-800'
+                                  : undefined
                             }
                           >
                             {formatServiceVerificationLabel(seg.serviceVerificationStatus)}
@@ -610,6 +710,17 @@ export function AuditDetailModal({
                               ? ` [${seg.serviceVerificationTier}]`
                               : ''}
                           </div>
+                          {seg.verificationMethod && seg.verificationMethod !== 'NOT_APPLICABLE' && (
+                            <div className="font-mono text-[10px] text-slate-500">
+                              Metode: {seg.verificationMethod}
+                              {seg.evidenceSource ? ` · ${seg.evidenceSource}` : ''}
+                            </div>
+                          )}
+                          {seg.stationIds && seg.stationIds.length > 0 && (
+                            <div className="font-mono text-[10px] text-slate-400">
+                              Station IDs: {seg.stationIds.join(' → ')}
+                            </div>
+                          )}
                           {seg.serviceVerificationEvidence.length > 0 && (
                             <div className="text-[10px] text-emerald-700">
                               Bukti: {seg.serviceVerificationEvidence.join(', ')}
@@ -623,6 +734,29 @@ export function AuditDetailModal({
                           {seg.serviceVerificationReason && (
                             <div className="text-[10px] text-slate-500">
                               {seg.serviceVerificationReason}
+                            </div>
+                          )}
+                          {seg.lastMileDetails && (
+                            <div className="rounded border border-indigo-200 bg-indigo-50/70 p-1.5 text-[10px] text-indigo-950">
+                              <div className="font-semibold">
+                                Rekonstruksi Last-Mile: {seg.lastMileDetails.selectedLastMileMode} (
+                                {seg.lastMileDetails.distanceKm !== null
+                                  ? `${seg.lastMileDetails.distanceKm.toFixed(2)} km`
+                                  : '—'}
+                                )
+                              </div>
+                              <div className="text-indigo-900/80">{seg.lastMileDetails.inferenceReason}</div>
+                              {seg.lastMileDetails.alternatives.length > 0 && (
+                                <div className="mt-1 text-slate-600">
+                                  Alternatif:{' '}
+                                  {seg.lastMileDetails.alternatives
+                                    .map(
+                                      (alt) =>
+                                        `${alt.modeLabel}: ${alt.distanceMeters !== null ? `${(alt.distanceMeters / 1000).toFixed(2)} km` : alt.rejectionReason || 'tidak layak'}`
+                                    )
+                                    .join(' | ')}
+                                </div>
+                              )}
                             </div>
                           )}
                           {seg.transferVerificationStatus !== 'NOT_APPLICABLE' && (

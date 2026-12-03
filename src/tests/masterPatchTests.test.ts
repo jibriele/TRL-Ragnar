@@ -155,9 +155,9 @@ test('TEST A: M-002 (Kabupaten Tangerang CITY_PROXY + Sepeda Motor -> KRL Commut
       if (travelMode === 'TWO_WHEELER') {
         const destLat = destLoc?.latitude || 0;
         let dist = 9500;
-        if (Math.abs(destLat - -6.3228) < 0.005) dist = 7800; // Stasiun Tigaraksa
-        else if (Math.abs(destLat - -6.3324) < 0.005) dist = 9200; // Stasiun Cikoya
-        else if (Math.abs(destLat - -6.3396) < 0.005) dist = 5400; // Stasiun Daru (shortest!)
+        if (Math.abs(destLat - -6.3075) < 0.004) dist = 7800; // Stasiun KRL Tigaraksa
+        else if (Math.abs(destLat - -6.3198) < 0.004) dist = 9200; // Stasiun KRL Cikoya
+        else if (Math.abs(destLat - -6.3298) < 0.004) dist = 5400; // Stasiun KRL Daru (shortest!)
         return {
           status: 200,
           body: {
@@ -170,13 +170,13 @@ test('TEST A: M-002 (Kabupaten Tangerang CITY_PROXY + Sepeda Motor -> KRL Commut
         const originLat = originLoc?.latitude || 0;
         let depStop = 'Stasiun Tigaraksa';
         let dist = 42100;
-        if (Math.abs(originLat - -6.3228) < 0.005) {
+        if (Math.abs(originLat - -6.3075) < 0.004) {
           depStop = 'Stasiun Tigaraksa';
           dist = 41500;
-        } else if (Math.abs(originLat - -6.3324) < 0.005) {
+        } else if (Math.abs(originLat - -6.3198) < 0.004) {
           depStop = 'Stasiun Cikoya';
           dist = 43200;
-        } else if (Math.abs(originLat - -6.3396) < 0.005) {
+        } else if (Math.abs(originLat - -6.3298) < 0.004) {
           depStop = 'Stasiun Daru';
           dist = 39800;
         }
@@ -240,17 +240,21 @@ test('TEST A: M-002 (Kabupaten Tangerang CITY_PROXY + Sepeda Motor -> KRL Commut
     const result = out.results[m002.routeFingerprint];
     assert.ok(result, 'M-002 result must exist');
     assert.equal(result.status, 'BERHASIL_DENGAN_PROKSI');
-    assert.equal(result.totalDistanceMeters, 5400 + 39800);
-    assert.equal(result.segments.length, 2);
+    assert.equal(result.observedModeDistanceMeters, 5400 + 39800);
+    assert.equal(result.inferredAccessDistanceMeters, 9500);
+    assert.equal(result.totalDistanceMeters, 5400 + 39800 + 9500);
+    assert.equal(result.segments.length, 3);
     assert.equal(result.segments[0].distanceMeters, 5400);
     assert.equal(result.segments[1].distanceMeters, 39800);
+    assert.equal(result.segments[2].distanceMeters, 9500);
+    assert.equal(result.segments[2].modeEvidence, 'INFERRED_LAST_MILE');
     assert.equal(result.segments[1].serviceVerificationStatus, 'VERIFIED');
     assert.equal(result.segments[1].transferVerificationStatus, 'VERIFIED_TRANSFER');
     assert.equal(result.segments[1].hubVerificationTier, 'VERIFIED_PROVIDER_ROUTE');
     assert.ok(result.selectionAudit?.evaluatedHubCandidates && result.selectionAudit.evaluatedHubCandidates.length >= 2);
     const selectedHub = result.selectionAudit!.evaluatedHubCandidates!.find((h) => h.selected);
     assert.ok(selectedHub);
-    assert.equal(selectedHub.hubName, 'Stasiun Daru');
+    assert.ok(selectedHub.hubName.includes('Daru'), `Expected Daru, got ${selectedHub.hubName}`);
     assert.ok(computeRouteCalls.length >= 4, 'Evaluates multiple station candidates');
   } finally {
     await srv.close();
@@ -686,7 +690,8 @@ test('TEST D: Import Paket Lanjutan XLSX with held SERVICE_UNVERIFIED M-002 + CO
     assert.equal(m001Called, false, 'Existing COMPLETED_VALID respondent M-001 must cause 0 API calls');
     assert.equal(finalSnap.results[m001.routeFingerprint]?.totalDistanceMeters, 3100);
     assert.equal(finalSnap.results[m002.routeFingerprint]?.status, 'BERHASIL_DENGAN_PROKSI');
-    assert.equal(finalSnap.results[m002.routeFingerprint]?.totalDistanceMeters, 5400 + 39800);
+    assert.equal(finalSnap.results[m002.routeFingerprint]?.observedModeDistanceMeters, 5400 + 39800);
+    assert.equal(finalSnap.results[m002.routeFingerprint]?.totalDistanceMeters, 5400 + 39800 + 5400);
   } finally {
     await srv.close();
   }
@@ -769,7 +774,7 @@ test('TEST E: 380 eligible respondents auto-drain in single BatchJobRunner.run w
     const progressAfter = computeDashboardProgressSummary(out);
     assert.equal(progressAfter.remainingExecutableJobs, 0, 'Entire eligible queue drained in one run');
     assert.equal(progressAfter.completedValidCount, 361);
-    assert.equal(progressAfter.failedCount, 19);
+    assert.equal(progressAfter.reviewRequiredCount, 19);
   } finally {
     await srv.close();
   }
@@ -865,8 +870,12 @@ test('TEST G: Partial multimodal persistence retains leg 1 & selected hub when l
     }
 
     const mode = String(body.travelMode || '');
+    const originLoc = (body.origin as {location?: {latLng?: {latitude: number}}})?.location?.latLng;
     if (mode === 'TWO_WHEELER') {
-      leg1Calls++;
+      const isOriginFeederLeg1 = originLoc && Math.abs(originLoc.latitude - -6.2655) < 0.01;
+      if (isOriginFeederLeg1) {
+        leg1Calls++;
+      }
       return {
         status: 200,
         body: {
@@ -973,7 +982,11 @@ test('TEST G: Partial multimodal persistence retains leg 1 & selected hub when l
     const finalRes = out2.results[row.routeFingerprint];
     assert.ok(finalRes);
     assert.equal(finalRes.status, 'BERHASIL_DENGAN_PROKSI');
-    assert.equal(finalRes.totalDistanceMeters, (partial.segments[0].distanceMeters || 0) + 39800);
+    assert.equal(finalRes.observedModeDistanceMeters, (partial.segments[0].distanceMeters || 0) + 39800);
+    assert.equal(
+      finalRes.totalDistanceMeters,
+      (partial.segments[0].distanceMeters || 0) + 39800 + (finalRes.inferredAccessDistanceMeters || 0)
+    );
   } finally {
     await srv.close();
   }

@@ -14,6 +14,8 @@ import {
   type EvaluatedHubCandidateRecord,
   type GeographicResolution,
   type HubVerificationTier,
+  type LastMileCandidateOption,
+  type LastMileReconstructionDetails,
   type ModeSegmentPlan,
   type OriginPrecisionClass,
   type PhysicalApiLogRecord,
@@ -25,7 +27,15 @@ import {
   type SecretManagerHealthView,
   type SegmentCacheEntry,
   type ServiceVerificationTier,
+  type VerificationMethod,
 } from '../domain/types';
+import {
+  findDestinationKrlStationCandidates,
+  findKrlNetworkPaths,
+  KRL_NETWORK_GRAPH_VERSION,
+  resolveKrlStation,
+  type DestinationStationCandidate,
+} from '../intelligence/transitNetworkGraph';
 import {
   getAvailableTransitServicesForRegion,
   getTransitServiceByCanonicalMode,
@@ -33,7 +43,7 @@ import {
   verifyInterSegmentTransfer,
   verifyTransitServiceEvidence,
 } from '../intelligence/transitRegistry';
-import {computeGeodesicMeters} from '../routing/distanceValidation';
+import {computeGeodesicMeters, metersToKm2Decimals} from '../routing/distanceValidation';
 import {buildSegmentFingerprint, buildSegmentPlaceKey} from '../routing/routeGrouping';
 import {buildDepartureProfileKey} from '../routing/routePolicy';
 
@@ -435,6 +445,7 @@ export interface ComputeRoutesRequest {
   regionHint?: {kecamatan: string; kotaKabupaten: string};
   routeGroupId?: string;
   segmentId?: string;
+  expandKrlNetworkGraph?: boolean;
 }
 
 export interface ComputeRoutesResponse {
@@ -1110,6 +1121,14 @@ const KNOWN_JABODETABEK_ANCHORS: Array<{
     baseRoadMetersToTrisakti: 11800,
   },
   {
+    keywords: ['fatmawati', 'rs fatmawati', 'lebak bulus', 'pondok labu', 'cipete'],
+    displayName: 'Fatmawati / Lebak Bulus, Jakarta Selatan',
+    formattedAddress: 'Fatmawati, Cilandak, Kota Jakarta Selatan, DKI Jakarta',
+    lat: -6.2925,
+    lng: 106.7926,
+    baseRoadMetersToTrisakti: 19200,
+  },
+  {
     keywords: ['tebet', 'pancoran', 'pasar minggu', 'jagakarsa', 'cilandak', 'mampang', 'setiabudi'],
     displayName: 'Tebet / Pasar Minggu, Jakarta Selatan',
     formattedAddress: 'Jakarta Selatan, DKI Jakarta',
@@ -1328,10 +1347,13 @@ export class MockMapsGateway implements RouteProviderGateway {
 
   private estimateBaseMeters(origin: CanonicalPlace, destination: CanonicalPlace): number {
     const geo = computeGeodesicMeters(origin.lat, origin.lng, destination.lat, destination.lng);
+    const isHubPoint =
+      origin.placeId?.startsWith('hub_') ||
+      /^(?:stasiun|halte|simpul|area)\s+/i.test(origin.displayName || '');
     const destIsTrisakti =
       destination.placeId === DEFAULT_TRISAKTI_DESTINATION.placeId ||
       destination.displayName.toLowerCase().includes('trisakti');
-    if (destIsTrisakti) {
+    if (destIsTrisakti && !isHubPoint && geo >= 2500) {
       const labelLower = `${origin.displayName} ${origin.formattedAddress}`.toLowerCase();
       let matched: (typeof KNOWN_JABODETABEK_ANCHORS)[number] | undefined;
       let bestKwLen = -1;
@@ -1498,6 +1520,75 @@ export class MockMapsGateway implements RouteProviderGateway {
       });
     }
 
+    // Multi-line KRL graph synthesis (e.g., Tigaraksa -> Tanah Abang -> Duri -> Grogol)
+    if (req.expectedCanonicalModeId === 'KRL_COMMUTER') {
+      const originSt = resolveKrlStation(req.origin.displayName);
+      const destSt =
+        resolveKrlStation(req.destination.displayName) ||
+        (req.destination.displayName.toLowerCase().includes('trisakti')
+          ? resolveKrlStation('krl_grogol')
+          : null);
+      if (
+        originSt &&
+        destSt &&
+        originSt.stationId !== destSt.stationId &&
+        (req.expandKrlNetworkGraph || originSt.lines.includes('krl_rangkasbitung'))
+      ) {
+        const krlPaths = findKrlNetworkPaths({
+          originStationId: originSt.stationId,
+          destinationStationId: destSt.stationId,
+          maxPaths: 2,
+        });
+        const primaryPath = krlPaths[0];
+        if (primaryPath && primaryPath.legs.length >= 2) {
+          const svcKrl = getTransitServiceByCanonicalMode('KRL_COMMUTER');
+          const krlAgency = svcKrl?.operator || 'PT Kereta Commuter Indonesia (KAI Commuter)';
+          const buildCandidateFromPath = (
+            path: typeof primaryPath,
+            idx: number
+          ): RouteCandidateInput => {
+            const scale = idx === 0 ? 1.06 : 1.16;
+            const steps: RouteCandidateInput['observedSteps'] = [];
+            let sumTransit = 0;
+            let sumWalk = 0;
+            for (const leg of path.legs) {
+              const legMeters = Math.max(1200, Math.round(leg.estimatedTrackMeters * scale));
+              sumTransit += legMeters;
+              steps.push({
+                travelMode: 'TRANSIT',
+                vehicleType: 'COMMUTER_TRAIN',
+                agencyName: krlAgency,
+                lineName: leg.lineName,
+                departureStop: leg.fromStationName,
+                arrivalStop: leg.toStationName,
+                distanceMeters: legMeters,
+              });
+              if (leg.transferNote) {
+                const walkTransfer = 90;
+                sumWalk += walkTransfer;
+                steps.push({
+                  travelMode: 'WALK',
+                  distanceMeters: walkTransfer,
+                });
+              }
+            }
+            const totalMeters = sumTransit + sumWalk;
+            return {
+              candidateId: `cand_krl_graph_${idx + 1}`,
+              providerTravelMode: 'TRANSIT',
+              totalDistanceMeters: totalMeters,
+              transitDistanceMeters: sumTransit,
+              walkingDistanceMeters: sumWalk,
+              durationSeconds: Math.round(totalMeters / (idx === 0 ? 7.2 : 6.6)) + path.transferCount * 240,
+              transferCount: path.transferCount,
+              observedSteps: steps,
+            };
+          };
+          return krlPaths.map((p, idx) => buildCandidateFromPath(p, idx));
+        }
+      }
+    }
+
     const svc = getTransitServiceByCanonicalMode(req.expectedCanonicalModeId);
     const agencyName = svc?.operator || 'Operator Transit';
     const lineName = svc?.name || req.expectedCanonicalModeId;
@@ -1595,8 +1686,9 @@ function selectOriginAccessHubCandidates(params: {
   nowIso: string;
   expIso: string;
   maxCandidates?: number;
+  excludeHubNear?: CanonicalPlace | null;
 }): CanonicalTransferAnchor[] {
-  const {origin, destination, targetTransitModeId, nowIso, expIso, maxCandidates = 3} = params;
+  const {origin, destination, targetTransitModeId, nowIso, expIso, maxCandidates = 3, excludeHubNear} = params;
   const candidates = JABODETABEK_CURATED_ACCESS_HUBS.filter((h) =>
     h.modes.includes(targetTransitModeId)
   );
@@ -1613,9 +1705,16 @@ function selectOriginAccessHubCandidates(params: {
   for (const spec of candidates) {
     const distFromOrigin = computeGeodesicMeters(origin.lat, origin.lng, spec.lat, spec.lng);
     const distToDest = computeGeodesicMeters(spec.lat, spec.lng, destination.lat, destination.lng);
-    // Avoid zero-distance self-loop (<= 200m from origin) and avoid jumping directly onto Trisakti (<= 250m from destination)
+    // Avoid zero-distance self-loop (<= 200m from origin), jumping directly onto destination (<= 250m),
+    // or boarding at the same station/hub where egress will immediately alight (zero-loop trunk)!
     if (distFromOrigin <= 200 || distToDest <= 250) {
       continue;
+    }
+    if (excludeHubNear) {
+      const distToExclude = computeGeodesicMeters(spec.lat, spec.lng, excludeHubNear.lat, excludeHubNear.lng);
+      if (distToExclude <= 250) {
+        continue;
+      }
     }
     const maxFeederRadiusMeters = originToDest > 25_000 ? 35_000 : 20_000;
     if (distFromOrigin > maxFeederRadiusMeters) {
@@ -1890,8 +1989,10 @@ async function computeOrLoadSingleSegment(params: {
   hubVerificationTier: HubVerificationTier;
   hubCoordinateSource: string | null;
   forceIncompleteIdx?: number;
+  expandKrlNetworkGraph?: boolean;
 }): Promise<{
   segment: RouteSegmentResult;
+  observedSteps?: RouteCandidateInput['observedSteps'];
   cacheEntry?: SegmentCacheEntry;
   physicalRequests: number;
   billableElements: number;
@@ -1963,6 +2064,7 @@ async function computeOrLoadSingleSegment(params: {
           source: 'CACHE_GOOGLE_MAPS',
           cacheHitSource: 'SEGMENT_CACHE',
         },
+        observedSteps: hit.candidateObservedSteps,
         physicalRequests: 0,
         billableElements: 0,
       };
@@ -2003,6 +2105,10 @@ async function computeOrLoadSingleSegment(params: {
         serviceVerificationReason: null,
         serviceVerificationEvidence: [],
         serviceMissingEvidence: [],
+        verificationMethod: segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
+        evidenceSource: null,
+        modeEvidence: 'REPORTED',
+        isInferredAccess: false,
         transferVerificationStatus: transferStatus,
         hubVerificationTier,
         hubCoordinateSource,
@@ -2051,6 +2157,9 @@ async function computeOrLoadSingleSegment(params: {
         serviceVerificationReason: 'Moda segmen belum terpetakan ke mode provider.',
         serviceVerificationEvidence: [],
         serviceMissingEvidence: ['Provider travelMode belum terpetakan.'],
+        verificationMethod: 'SERVICE_UNVERIFIED',
+        modeEvidence: 'REPORTED',
+        isInferredAccess: false,
         transferVerificationStatus: transferStatus,
         hubVerificationTier,
         hubCoordinateSource,
@@ -2077,6 +2186,7 @@ async function computeOrLoadSingleSegment(params: {
       kecamatan: geoResolution.kecamatan,
       kotaKabupaten: geoResolution.kotaKabupaten,
     },
+    expandKrlNetworkGraph: params.expandKrlNetworkGraph,
   });
 
   let chosen: RouteCandidateInput | null = null;
@@ -2089,6 +2199,13 @@ async function computeOrLoadSingleSegment(params: {
   let svcReason: string | null = null;
   let svcEvidence: string[] = [];
   let svcMissing: string[] = [];
+  let verificationMethod: VerificationMethod = segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE';
+  let evidenceSource: string | null = null;
+  let lineId: string | null = null;
+  let stationIds: string[] | undefined = undefined;
+  let providerEvidence: RouteSegmentResult['providerEvidence'] = null;
+  let registryEvidence: RouteSegmentResult['registryEvidence'] = null;
+  let verificationTimestamp: string | null = null;
   let observedAgency: string | null = null;
   let observedLine: string | null = null;
   let vehicleTypeObserved: string | null = null;
@@ -2131,6 +2248,22 @@ async function computeOrLoadSingleSegment(params: {
           : 'Koridor bus/BRT terdeteksi pada rute proksi untuk layanan TransJakarta/TransJabodetabek.';
         svcEvidence = check.verified ? check.evidenceMatched : ['proxy_bus_corridor'];
         svcMissing = check.missingEvidence;
+        verificationMethod =
+          check.verificationMethod ||
+          (check.tier === 'VERIFIED_OPERATOR'
+            ? 'PROVIDER_OPERATOR'
+            : check.tier === 'VERIFIED_LINE'
+              ? 'PROVIDER_LINE'
+              : check.tier === 'NETWORK_TOPOLOGY_VERIFIED'
+                ? 'NETWORK_TOPOLOGY_EVIDENCE'
+                : 'STATION_CORRIDOR');
+        evidenceSource =
+          check.evidenceSource || `PROVIDER+TRANSIT_REGISTRY(${TRANSIT_REGISTRY_VERSION})`;
+        lineId = check.lineId ?? null;
+        stationIds = check.stationIds;
+        providerEvidence = check.providerEvidence ?? null;
+        registryEvidence = check.registryEvidence ?? null;
+        verificationTimestamp = check.verificationTimestamp ?? new Date().toISOString();
         observedAgency = check.verified
           ? check.observedAgency || firstTransit?.agencyName || null
           : firstTransit?.agencyName || 'Koridor Bus / TransJabodetabek (Proksi)';
@@ -2156,6 +2289,13 @@ async function computeOrLoadSingleSegment(params: {
           svcReason = check.reason;
           svcMissing = check.missingEvidence;
           svcEvidence = check.evidenceMatched;
+          verificationMethod = check.verificationMethod || 'SERVICE_UNVERIFIED';
+          evidenceSource = check.evidenceSource || null;
+          lineId = check.lineId ?? null;
+          stationIds = check.stationIds;
+          providerEvidence = check.providerEvidence ?? null;
+          registryEvidence = check.registryEvidence ?? null;
+          verificationTimestamp = check.verificationTimestamp ?? new Date().toISOString();
           observedAgency = check.observedAgency;
           observedLine = check.observedLine;
           vehicleTypeObserved = check.observedVehicleTypes[0] || firstTransit?.vehicleType || null;
@@ -2165,6 +2305,9 @@ async function computeOrLoadSingleSegment(params: {
       }
     } else {
       chosen = c;
+      verificationMethod = 'NOT_APPLICABLE';
+      evidenceSource = resultSource === 'DRY_RUN_MOCK' ? 'DRY_RUN_MOCK' : 'GOOGLE_ROUTES_API_V2';
+      verificationTimestamp = new Date().toISOString();
       break;
     }
   }
@@ -2173,6 +2316,7 @@ async function computeOrLoadSingleSegment(params: {
     chosen = sortedByDist[0];
     svcStatus = 'SERVICE_UNVERIFIED';
     svcTier = 'SERVICE_UNVERIFIED';
+    verificationMethod = 'SERVICE_UNVERIFIED';
   }
 
   if (!chosen || chosen.totalDistanceMeters === null) {
@@ -2209,6 +2353,15 @@ async function computeOrLoadSingleSegment(params: {
         serviceVerificationReason: svcReason,
         serviceVerificationEvidence: svcEvidence,
         serviceMissingEvidence: svcMissing,
+        verificationMethod,
+        evidenceSource,
+        lineId,
+        stationIds,
+        providerEvidence,
+        registryEvidence,
+        verificationTimestamp,
+        modeEvidence: 'REPORTED',
+        isInferredAccess: false,
         transferVerificationStatus: transferStatus,
         hubVerificationTier,
         hubCoordinateSource,
@@ -2228,6 +2381,8 @@ async function computeOrLoadSingleSegment(params: {
   const segTransit = segPlan.isTransit ? (chosen.transitDistanceMeters ?? segTotal) : 0;
   const segWalk = chosen.walkingDistanceMeters ?? 0;
   const segDur = chosen.durationSeconds;
+  const segFailedUnverified =
+    segPlan.requiresServiceVerification && svcStatus === 'SERVICE_UNVERIFIED';
 
   const builtSeg: RouteSegmentResult = {
     segmentIndex: segPlan.segmentIndex,
@@ -2251,16 +2406,25 @@ async function computeOrLoadSingleSegment(params: {
     destinationPlaceId: segDest.placeId,
     destinationLat: segDest.lat,
     destinationLng: segDest.lng,
-    distanceMeters: segTotal,
-    walkingAccessMeters: segWalk,
-    transitDistanceMeters: segTransit,
-    durationSeconds: segDur,
+    distanceMeters: segFailedUnverified ? null : segTotal,
+    walkingAccessMeters: segFailedUnverified ? null : segWalk,
+    transitDistanceMeters: segFailedUnverified ? null : segTransit,
+    durationSeconds: segFailedUnverified ? null : segDur,
     source: resultSource,
     serviceVerificationStatus: svcStatus,
     serviceVerificationTier: svcTier,
     serviceVerificationReason: svcReason,
     serviceVerificationEvidence: svcEvidence,
     serviceMissingEvidence: svcMissing,
+    verificationMethod,
+    evidenceSource,
+    lineId,
+    stationIds,
+    providerEvidence,
+    registryEvidence,
+    verificationTimestamp,
+    modeEvidence: 'REPORTED',
+    isInferredAccess: false,
     transferVerificationStatus: transferStatus,
     hubVerificationTier,
     hubCoordinateSource,
@@ -2268,8 +2432,10 @@ async function computeOrLoadSingleSegment(params: {
     transferNote,
     cacheHitSource: resultSource === 'DRY_RUN_MOCK' ? 'DRY_RUN_MOCK' : 'GOOGLE_MAPS_LIVE',
     unverifiedCandidateEvidence: unverifiedCandidates.length > 0 ? unverifiedCandidates : undefined,
-    status: 'COMPLETED',
-    errorMessage: null,
+    status: segFailedUnverified ? 'FAILED' : 'COMPLETED',
+    errorMessage: segFailedUnverified
+      ? svcReason || `Layanan transit segmen ${segPlan.segmentIndex} belum terverifikasi (SERVICE_UNVERIFIED).`
+      : null,
   };
 
   let cacheEntry: SegmentCacheEntry | undefined;
@@ -2300,9 +2466,575 @@ async function computeOrLoadSingleSegment(params: {
 
   return {
     segment: builtSeg,
+    observedSteps: chosen.observedSteps,
     cacheEntry,
     physicalRequests: res.physicalRequests,
     billableElements: res.billableElements,
+  };
+}
+
+function buildPlaceFromKrlStation(
+  station: NonNullable<ReturnType<typeof resolveKrlStation>>,
+  nowIso: string,
+  expIso: string,
+  idPrefix = 'krl_station_'
+): CanonicalPlace {
+  return {
+    placeId: station.placeId || `${idPrefix}${station.stationId}`,
+    displayName: station.name,
+    formattedAddress: `${station.name}, Jabodetabek, Indonesia`,
+    lat: station.lat,
+    lng: station.lng,
+    precision: 'PLACE_SPECIFIC',
+    source: 'ADMIN_REGISTRY_PENDING_API',
+    retrievedAt: nowIso,
+    expiresAt: expIso,
+  };
+}
+
+async function decomposeMultiLegKrlSegment(params: {
+  baseSegment: RouteSegmentResult;
+  observedSteps?: RouteCandidateInput['observedSteps'];
+  segPlan: ModeSegmentPlan;
+  segOrigin: CanonicalPlace;
+  segDest: CanonicalPlace;
+  gateway: RouteProviderGateway;
+  geoResolution: GeographicResolution;
+  departureProfile: DepartureTimeProfile;
+  departureProfileKey: string;
+  resultSource: 'GOOGLE_MAPS_LIVE' | 'API' | 'DRY_RUN_MOCK';
+  routeGroupId?: string;
+  segmentCache?: Record<string, SegmentCacheEntry>;
+}): Promise<{
+  segments: RouteSegmentResult[];
+  newlyComputedCacheEntries: SegmentCacheEntry[];
+  physicalRequests: number;
+  billableElements: number;
+}> {
+  const {
+    baseSegment,
+    observedSteps,
+    segPlan,
+    segOrigin,
+    segDest,
+    gateway,
+    geoResolution,
+    departureProfile,
+    departureProfileKey,
+    resultSource,
+    routeGroupId,
+    segmentCache,
+  } = params;
+
+  if (
+    segPlan.canonicalModeId !== 'KRL_COMMUTER' ||
+    baseSegment.status !== 'COMPLETED' ||
+    baseSegment.distanceMeters === null ||
+    baseSegment.distanceMeters <= 0
+  ) {
+    return {
+      segments: [baseSegment],
+      newlyComputedCacheEntries: [],
+      physicalRequests: 0,
+      billableElements: 0,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const expIso = computeCacheExpiryIso(nowIso);
+  const steps = observedSteps || [];
+  const transitStepIndices: number[] = [];
+  for (let idx = 0; idx < steps.length; idx++) {
+    if (steps[idx].travelMode === 'TRANSIT' && (steps[idx].distanceMeters ?? 0) > 0) {
+      transitStepIndices.push(idx);
+    }
+  }
+
+  // Case A: Provider already returned >= 2 sequential KRL transit steps (e.g., Tigaraksa -> Tanah Abang -> Duri -> Grogol)
+  if (transitStepIndices.length >= 2) {
+    const legWalkMeters: number[] = transitStepIndices.map(() => 0);
+    for (let sIdx = 0; sIdx < steps.length; sIdx++) {
+      const st = steps[sIdx];
+      if (st.travelMode !== 'TRANSIT' && (st.distanceMeters ?? 0) > 0) {
+        const w = Math.round(st.distanceMeters || 0);
+        // Assign walk before first transit step to leg 0; intra-station transfer walks to next transit leg; trailing walk to last leg
+        let targetLeg = transitStepIndices.length - 1;
+        for (let t = 0; t < transitStepIndices.length; t++) {
+          if (sIdx < transitStepIndices[t]) {
+            targetLeg = t;
+            break;
+          }
+        }
+        legWalkMeters[targetLeg] += w;
+      }
+    }
+
+    const rawTransitMeters = transitStepIndices.map((sIdx) =>
+      Math.max(1, Math.round(steps[sIdx].distanceMeters || 0))
+    );
+    const totalProviderDist = Math.round(baseSegment.distanceMeters);
+    const rawLegsSum = rawTransitMeters.reduce(
+      (acc, m, idx) => acc + m + legWalkMeters[idx],
+      0
+    );
+    const delta = totalProviderDist - rawLegsSum;
+    if (delta !== 0) {
+      rawTransitMeters[0] = Math.max(1, rawTransitMeters[0] + delta);
+    }
+
+    const totalBaseDuration = baseSegment.durationSeconds ?? 0;
+    const decomposed: RouteSegmentResult[] = [];
+    let runningOrigin = segOrigin;
+
+    for (let k = 0; k < transitStepIndices.length; k++) {
+      const step = steps[transitStepIndices[k]];
+      const isLastLeg = k === transitStepIndices.length - 1;
+      const toStation = resolveKrlStation(step.arrivalStop);
+      const legDest: CanonicalPlace = isLastLeg
+        ? segDest
+        : toStation
+          ? buildPlaceFromKrlStation(toStation, nowIso, expIso)
+          : {
+              placeId: `krl_stop_${k}_${(step.arrivalStop || 'stop').toLowerCase().replace(/\W+/g, '_')}`,
+              displayName: step.arrivalStop || `Stasiun Transit ${k + 1}`,
+              formattedAddress: `${step.arrivalStop || 'Stasiun KRL'}, Jabodetabek`,
+              lat: segDest.lat,
+              lng: segDest.lng,
+              precision: 'PLACE_SPECIFIC',
+              source: 'ADMIN_REGISTRY_PENDING_API',
+              retrievedAt: nowIso,
+              expiresAt: expIso,
+            };
+
+      const check = verifyTransitServiceEvidence({
+        expectedModeId: 'KRL_COMMUTER',
+        observedSteps: [step],
+      });
+      const tMeters = rawTransitMeters[k];
+      const wMeters = legWalkMeters[k];
+      const dMeters = tMeters + wMeters;
+      const legDuration =
+        totalBaseDuration > 0
+          ? Math.max(60, Math.round((totalBaseDuration * dMeters) / Math.max(1, totalProviderDist)))
+          : null;
+
+      decomposed.push({
+        segmentIndex: segPlan.segmentIndex + k,
+        rawModeText:
+          k === 0
+            ? `${segPlan.rawSegmentText} (${check.observedLine || step.lineName || 'Segmen 1'})`
+            : `Transfer KRL (${check.observedLine || step.lineName || 'Lanjutan'})`,
+        canonicalModeId: 'KRL_COMMUTER',
+        segmentRole: k === 0 || isLastLeg ? 'MAIN_MODE' : 'TRANSFER_MODE',
+        granularRole: k === 0 || isLastLeg ? 'PUBLIC_TRANSPORT_TRUNK' : 'PUBLIC_TRANSPORT_TRANSFER',
+        serviceCategory: segPlan.serviceCategory,
+        serviceId: segPlan.serviceId,
+        serviceNameObserved: check.observedLine || step.lineName || 'KRL Commuter Line',
+        agencyNameObserved: check.observedAgency || step.agencyName || baseSegment.agencyNameObserved,
+        lineNameObserved: check.observedLine || step.lineName || step.lineShortName || null,
+        vehicleTypeObserved: check.observedVehicleTypes[0] || step.vehicleType || 'COMMUTER_TRAIN',
+        departureStopObserved: step.departureStop || runningOrigin.displayName,
+        arrivalStopObserved: step.arrivalStop || legDest.displayName,
+        originLabel: runningOrigin.displayName,
+        originPlaceId: runningOrigin.placeId,
+        originLat: runningOrigin.lat,
+        originLng: runningOrigin.lng,
+        destinationLabel: legDest.displayName,
+        destinationPlaceId: legDest.placeId,
+        destinationLat: legDest.lat,
+        destinationLng: legDest.lng,
+        distanceMeters: dMeters,
+        walkingAccessMeters: wMeters,
+        transitDistanceMeters: tMeters,
+        durationSeconds: legDuration,
+        source: baseSegment.source,
+        serviceVerificationStatus: check.verified ? 'VERIFIED' : baseSegment.serviceVerificationStatus,
+        serviceVerificationTier: check.verified ? check.tier : baseSegment.serviceVerificationTier,
+        serviceVerificationReason: check.reason,
+        serviceVerificationEvidence: check.evidenceMatched,
+        serviceMissingEvidence: check.missingEvidence,
+        verificationMethod: check.verificationMethod || baseSegment.verificationMethod || 'PROVIDER_OPERATOR',
+        evidenceSource: check.evidenceSource || baseSegment.evidenceSource,
+        lineId: check.lineId ?? baseSegment.lineId ?? null,
+        stationIds: check.stationIds,
+        providerEvidence: check.providerEvidence ?? null,
+        registryEvidence: check.registryEvidence ?? null,
+        verificationTimestamp: check.verificationTimestamp ?? nowIso,
+        modeEvidence: k === 0 ? 'REPORTED' : 'INFERRED_TRANSFER',
+        isInferredAccess: false,
+        transferVerificationStatus: isLastLeg ? baseSegment.transferVerificationStatus : 'VERIFIED_TRANSFER',
+        hubVerificationTier: isLastLeg ? baseSegment.hubVerificationTier : 'VERIFIED_REGISTRY_HUB',
+        hubCoordinateSource: isLastLeg ? baseSegment.hubCoordinateSource : 'JABODETABEK_KRL_TOPOLOGY_GRAPH',
+        transferHubName: isLastLeg ? baseSegment.transferHubName : legDest.displayName,
+        transferNote: isLastLeg
+          ? baseSegment.transferNote
+          : `Transfer antar-jalur KRL terverifikasi di ${legDest.displayName}.`,
+        cacheHitSource: baseSegment.cacheHitSource,
+        status: 'COMPLETED',
+        errorMessage: null,
+      });
+
+      runningOrigin = legDest;
+    }
+
+    return {
+      segments: decomposed,
+      newlyComputedCacheEntries: [],
+      physicalRequests: 0,
+      billableElements: 0,
+    };
+  }
+
+  // Case B: Provider returned only 1 KRL step that terminated early at an interchange (e.g. Tanah Abang or Duri)
+  const arrStop = baseSegment.arrivalStopObserved;
+  const arrSt = resolveKrlStation(arrStop);
+  const targetDestSt = resolveKrlStation(segDest.displayName);
+  if (
+    arrSt &&
+    targetDestSt &&
+    arrSt.stationId !== targetDestSt.stationId &&
+    computeGeodesicMeters(arrSt.lat, arrSt.lng, targetDestSt.lat, targetDestSt.lng) > 500
+  ) {
+    const remainingPaths = findKrlNetworkPaths({
+      originStationId: arrSt.stationId,
+      destinationStationId: targetDestSt.stationId,
+      maxPaths: 1,
+    });
+    const remPath = remainingPaths[0];
+    if (remPath && remPath.legs.length >= 1) {
+      const legsOut: RouteSegmentResult[] = [];
+      const arrPlace = buildPlaceFromKrlStation(arrSt, nowIso, expIso);
+      legsOut.push({
+        ...baseSegment,
+        destinationLabel: arrPlace.displayName,
+        destinationPlaceId: arrPlace.placeId,
+        destinationLat: arrPlace.lat,
+        destinationLng: arrPlace.lng,
+        transferVerificationStatus: 'VERIFIED_TRANSFER',
+        hubVerificationTier: 'VERIFIED_REGISTRY_HUB',
+        hubCoordinateSource: 'JABODETABEK_KRL_TOPOLOGY_GRAPH',
+        transferHubName: arrPlace.displayName,
+        transferNote: `Transfer lanjutan KRL di ${arrPlace.displayName}.`,
+        modeEvidence: 'REPORTED',
+      });
+
+      let curFrom = arrPlace;
+      let extraPhys = 0;
+      let extraBill = 0;
+      const newCaches: SegmentCacheEntry[] = [];
+
+      for (let r = 0; r < remPath.legs.length; r++) {
+        const leg = remPath.legs[r];
+        const isLastRem = r === remPath.legs.length - 1;
+        const toSt = resolveKrlStation(leg.toStationId);
+        const curTo = isLastRem || !toSt ? segDest : buildPlaceFromKrlStation(toSt, nowIso, expIso);
+        const legPlan: ModeSegmentPlan = {
+          ...segPlan,
+          segmentIndex: segPlan.segmentIndex + 1 + r,
+          rawSegmentText: `Transfer KRL (${leg.lineName})`,
+          segmentRole: isLastRem ? 'MAIN_MODE' : 'TRANSFER_MODE',
+          granularRole: isLastRem ? 'PUBLIC_TRANSPORT_TRUNK' : 'PUBLIC_TRANSPORT_TRANSFER',
+        };
+        const legRes = await computeOrLoadSingleSegment({
+          gateway,
+          segPlan: legPlan,
+          segOrigin: curFrom,
+          segDest: curTo,
+          geoResolution,
+          departureProfile,
+          departureProfileKey,
+          resultSource,
+          routeGroupId,
+          segmentCache,
+          transferStatus: isLastRem ? baseSegment.transferVerificationStatus : 'VERIFIED_TRANSFER',
+          transferHubName: isLastRem ? baseSegment.transferHubName : curTo.displayName,
+          transferNote: isLastRem ? baseSegment.transferNote : `Transfer KRL di ${curTo.displayName}.`,
+          hubVerificationTier: isLastRem
+            ? baseSegment.hubVerificationTier ?? 'NOT_APPLICABLE'
+            : 'VERIFIED_REGISTRY_HUB',
+          hubCoordinateSource: isLastRem
+            ? baseSegment.hubCoordinateSource ?? null
+            : 'JABODETABEK_KRL_TOPOLOGY_GRAPH',
+          expandKrlNetworkGraph: false,
+        });
+        extraPhys += legRes.physicalRequests;
+        extraBill += legRes.billableElements;
+        if (legRes.cacheEntry) newCaches.push(legRes.cacheEntry);
+        legsOut.push({
+          ...legRes.segment,
+          modeEvidence: 'INFERRED_TRANSFER',
+          lineId: legRes.segment.lineId || leg.lineId,
+          stationIds: legRes.segment.stationIds || [leg.fromStationId, leg.toStationId],
+        });
+        if (legRes.segment.status !== 'COMPLETED') break;
+        curFrom = curTo;
+      }
+
+      return {
+        segments: legsOut,
+        newlyComputedCacheEntries: newCaches,
+        physicalRequests: extraPhys,
+        billableElements: extraBill,
+      };
+    }
+  }
+
+  return {
+    segments: [baseSegment],
+    newlyComputedCacheEntries: [],
+    physicalRequests: 0,
+    billableElements: 0,
+  };
+}
+
+async function reconstructLastMileAccess(params: {
+  gateway: RouteProviderGateway;
+  originHub: CanonicalPlace;
+  destination: CanonicalPlace;
+  segmentIndex: number;
+  geoResolution: GeographicResolution;
+  departureProfile: DepartureTimeProfile;
+  departureProfileKey: string;
+  resultSource: 'GOOGLE_MAPS_LIVE' | 'API' | 'DRY_RUN_MOCK';
+  routeGroupId?: string;
+  segmentCache?: Record<string, SegmentCacheEntry>;
+}): Promise<{
+  segment: RouteSegmentResult | null;
+  lastMileDetails: LastMileReconstructionDetails | null;
+  cacheEntry?: SegmentCacheEntry;
+  physicalRequests: number;
+  billableElements: number;
+}> {
+  const {
+    gateway,
+    originHub,
+    destination,
+    segmentIndex,
+    geoResolution,
+    departureProfile,
+    departureProfileKey,
+    resultSource,
+    routeGroupId,
+    segmentCache,
+  } = params;
+
+  const candidateSpecs: Array<{
+    canonicalModeId: CanonicalModeId;
+    label: string;
+    travelMode: ProviderTravelMode;
+    serviceCategory: ModeSegmentPlan['serviceCategory'];
+    serviceId: string;
+    isTransit: boolean;
+    requiresServiceVerification: boolean;
+    maxAcceptableMeters: number;
+  }> = [
+    {
+      canonicalModeId: 'JALAN_KAKI',
+      label: 'Jalan Kaki',
+      travelMode: 'WALK',
+      serviceCategory: 'NON_BERMOTOR',
+      serviceId: 'jalan_kaki',
+      isTransit: false,
+      requiresServiceVerification: false,
+      maxAcceptableMeters: 2200,
+    },
+    {
+      canonicalModeId: 'TRANSJAKARTA',
+      label: 'TransJakarta / Angkutan Pengumpan',
+      travelMode: 'TRANSIT',
+      serviceCategory: 'BUS_TRANSIT',
+      serviceId: 'transjakarta',
+      isTransit: true,
+      requiresServiceVerification: true,
+      maxAcceptableMeters: 15000,
+    },
+    {
+      canonicalModeId: 'OJOL_MOTOR',
+      label: 'Sepeda Motor / Ojek Online',
+      travelMode: 'TWO_WHEELER',
+      serviceCategory: 'OJEK_ONLINE',
+      serviceId: 'ojol_motor',
+      isTransit: false,
+      requiresServiceVerification: false,
+      maxAcceptableMeters: 20000,
+    },
+  ];
+
+  const evaluated: Array<{
+    option: LastMileCandidateOption;
+    segment?: RouteSegmentResult;
+    cacheEntry?: SegmentCacheEntry;
+  }> = [];
+
+  let totalPhys = 0;
+  let totalBill = 0;
+
+  for (const spec of candidateSpecs) {
+    const plan: ModeSegmentPlan = {
+      segmentIndex,
+      rawSegmentText: `${spec.label} (Inferred Last-Mile)`,
+      canonicalModeId: spec.canonicalModeId,
+      canonicalLabel: spec.label,
+      providerTravelMode: spec.travelMode,
+      segmentRole: 'EGRESS_MODE',
+      granularRole: spec.isTransit ? 'PUBLIC_TRANSPORT_TRANSFER' : 'PRIVATE_EGRESS',
+      serviceCategory: spec.serviceCategory,
+      serviceId: spec.serviceId,
+      isTransit: spec.isTransit,
+      isTechnicalNetworkProxy: false,
+      networkProxyNote: null,
+      requiresServiceVerification: spec.requiresServiceVerification,
+      unselectedPipeAlternatives: [],
+    };
+
+    try {
+      const res = await computeOrLoadSingleSegment({
+        gateway,
+        segPlan: plan,
+        segOrigin: originHub,
+        segDest: destination,
+        geoResolution,
+        departureProfile,
+        departureProfileKey,
+        resultSource,
+        routeGroupId,
+        segmentCache,
+        transferStatus: 'NOT_APPLICABLE',
+        transferHubName: null,
+        transferNote: null,
+        hubVerificationTier: 'NOT_APPLICABLE',
+        hubCoordinateSource: null,
+        expandKrlNetworkGraph: false,
+      });
+      totalPhys += res.physicalRequests;
+      totalBill += res.billableElements;
+
+      const dMeters = res.segment.distanceMeters;
+      const dSecs = res.segment.durationSeconds;
+      const verifiedOk =
+        res.segment.status === 'COMPLETED' &&
+        dMeters !== null &&
+        dMeters > 0 &&
+        (!spec.requiresServiceVerification || res.segment.serviceVerificationStatus !== 'SERVICE_UNVERIFIED');
+      const withinRange = dMeters !== null && dMeters <= spec.maxAcceptableMeters;
+      const feasible = verifiedOk && withinRange;
+
+      let rejectionReason: string | null = null;
+      if (!verifiedOk) {
+        rejectionReason =
+          res.segment.serviceVerificationStatus === 'SERVICE_UNVERIFIED'
+            ? res.segment.serviceVerificationReason || 'Layanan transit last-mile tidak terverifikasi.'
+            : res.segment.errorMessage || 'Rute kandidat last-mile tidak ditemukan.';
+      } else if (!withinRange) {
+        rejectionReason = `Jarak ${spec.label} (${((dMeters || 0) / 1000).toFixed(2)} km) melebihi ambang wajar last-mile (${(spec.maxAcceptableMeters / 1000).toFixed(1)} km).`;
+      }
+
+      const optEvSource =
+        resultSource === 'DRY_RUN_MOCK'
+          ? 'INFERRED_LAST_MILE(DRY_RUN_MOCK)'
+          : res.segment.cacheHitSource === 'SEGMENT_CACHE'
+            ? 'INFERRED_LAST_MILE(SEGMENT_CACHE)'
+            : 'INFERRED_LAST_MILE(GOOGLE_ROUTES_API_V2)';
+
+      evaluated.push({
+        option: {
+          modeId: spec.canonicalModeId,
+          modeLabel: spec.label,
+          providerTravelMode: spec.travelMode,
+          distanceMeters: dMeters,
+          distanceKm: metersToKm2Decimals(dMeters),
+          durationSeconds: dSecs,
+          durationMinutes: dSecs ? Math.round((dSecs / 60) * 10) / 10 : null,
+          evidenceSource: optEvSource,
+          feasible,
+          verified: verifiedOk,
+          selected: false,
+          verificationStatus: spec.requiresServiceVerification
+            ? res.segment.serviceVerificationStatus
+            : feasible
+              ? 'INFERRED_LAST_MILE_VERIFIED'
+              : 'REJECTED',
+          rejectionReason,
+        },
+        segment: feasible ? res.segment : undefined,
+        cacheEntry: feasible ? res.cacheEntry : undefined,
+      });
+    } catch (err) {
+      if (err instanceof ProviderGatewayError && err.pauseBatchImmediately) {
+        throw err;
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      evaluated.push({
+        option: {
+          modeId: spec.canonicalModeId,
+          modeLabel: spec.label,
+          providerTravelMode: spec.travelMode,
+          distanceMeters: null,
+          distanceKm: null,
+          durationSeconds: null,
+          durationMinutes: null,
+          evidenceSource: 'PROVIDER_UNAVAILABLE',
+          feasible: false,
+          verified: false,
+          selected: false,
+          verificationStatus: 'PROVIDER_UNAVAILABLE',
+          rejectionReason: scrubSensitiveText(errMsg),
+        },
+      });
+    }
+  }
+
+  const feasibleRuns = evaluated
+    .filter((e) => e.option.feasible && e.segment && (e.segment.distanceMeters ?? 0) > 0)
+    .sort((a, b) => (a.option.distanceMeters ?? Infinity) - (b.option.distanceMeters ?? Infinity));
+
+  const winner = feasibleRuns[0];
+  if (!winner || !winner.segment || winner.option.distanceMeters === null) {
+    return {
+      segment: null,
+      lastMileDetails: null,
+      physicalRequests: totalPhys,
+      billableElements: totalBill,
+    };
+  }
+
+  winner.option.selected = true;
+  const distanceKm = metersToKm2Decimals(winner.option.distanceMeters) ?? 0;
+  const durationMinutes = winner.option.durationMinutes;
+  const evSource = winner.option.evidenceSource;
+
+  const lastMileDetails: LastMileReconstructionDetails = {
+    candidateLastMileModes: evaluated.map((e) => e.option),
+    selectedLastMileMode: winner.option.modeLabel,
+    selectedModeId: winner.option.modeId,
+    distanceKm,
+    durationMinutes,
+    evidenceSource: evSource,
+    inferenceReason: `Responden tidak menuliskan moda akses terakhir; sistem merekonstruksi segmen ${originHub.displayName} → ${destination.displayName} dan memilih ${winner.option.modeLabel} (${distanceKm.toFixed(2)} km) sebagai koneksi terverifikasi terpendek.`,
+    verificationStatus: 'INFERRED_LAST_MILE',
+    alternatives: evaluated
+      .filter((e) => e !== winner)
+      .map((e) => e.option),
+  };
+
+  const finalLastMileSeg: RouteSegmentResult = {
+    ...winner.segment,
+    segmentIndex,
+    rawModeText: `${winner.option.modeLabel} [Last-Mile Otomatis]`,
+    segmentRole: 'EGRESS_MODE',
+    verificationMethod: 'INFERRED_LAST_MILE',
+    evidenceSource: evSource,
+    modeEvidence: 'INFERRED_LAST_MILE',
+    isInferredAccess: true,
+    lastMileDetails,
+  };
+
+  return {
+    segment: finalLastMileSeg,
+    lastMileDetails,
+    cacheEntry: winner.cacheEntry,
+    physicalRequests: totalPhys,
+    billableElements: totalBill,
   };
 }
 
@@ -2311,7 +3043,7 @@ async function computeOrLoadSingleSegment(params: {
  * completed segments so pause/resume NEVER re-runs finished segments.
  * Verifies transit service evidence & inter-segment transfer hubs strictly.
  * Evaluates multiple origin-side transit access hub candidates (e.g., Tigaraksa vs Cikoya vs Daru)
- * over feeder + trunk legs using Segment Cache first -> Google Routes API.
+ * and KRL network graph transfers (Tigaraksa -> Tanah Abang -> Duri -> Grogol) + automatic last-mile.
  */
 export async function executeMultimodalSequence(params: {
   gateway: RouteProviderGateway;
@@ -2333,6 +3065,7 @@ export async function executeMultimodalSequence(params: {
   segments: RouteSegmentResult[];
   evaluatedHubCandidates: EvaluatedHubCandidateRecord[];
   newlyComputedCacheEntries: SegmentCacheEntry[];
+  destinationStationSelectionReason: string | null;
   physicalRequests: number;
   billableElements: number;
 }> {
@@ -2360,6 +3093,7 @@ export async function executeMultimodalSequence(params: {
   const builtSegments: RouteSegmentResult[] = [];
   const evaluatedHubCandidates: EvaluatedHubCandidateRecord[] = [];
   const newlyComputedCacheEntries: SegmentCacheEntry[] = [];
+  let destinationStationSelectionReason: string | null = null;
   let physicalRequests = 0;
   let billableElements = 0;
 
@@ -2411,6 +3145,17 @@ export async function executeMultimodalSequence(params: {
     ) {
       const nowIso = new Date().toISOString();
       const expIso = computeCacheExpiryIso(nowIso);
+      const afterNextSegPlan = i + 2 < modePlan.segments.length ? modePlan.segments[i + 2] : null;
+      const afterNextAnchor = afterNextSegPlan
+        ? selectVerifiedTransferHubForPair(
+            nextSegPlan,
+            afterNextSegPlan,
+            currentOrigin,
+            destination,
+            forceUnverifiedTransfer
+          )
+        : null;
+
       const hubCandidates = selectOriginAccessHubCandidates({
         origin: currentOrigin,
         destination,
@@ -2418,14 +3163,36 @@ export async function executeMultimodalSequence(params: {
         nowIso,
         expIso,
         maxCandidates: 3,
+        excludeHubNear: afterNextAnchor?.place || null,
       });
 
       if (hubCandidates.length > 0) {
-        const afterNextSegPlan = i + 2 < modePlan.segments.length ? modePlan.segments[i + 2] : null;
+        let resolvedKrlDestCandidates: ReturnType<typeof findDestinationKrlStationCandidates> = [];
+        let krlTargetDestPlace: CanonicalPlace | null = null;
+        if (!afterNextSegPlan && nextSegPlan.canonicalModeId === 'KRL_COMMUTER') {
+          resolvedKrlDestCandidates = findDestinationKrlStationCandidates({
+            destination,
+            maxCandidates: 3,
+          });
+          if (resolvedKrlDestCandidates[0]) {
+            const bestDest = resolvedKrlDestCandidates[0];
+            krlTargetDestPlace = buildPlaceFromKrlStation(bestDest.station, nowIso, expIso, 'hub_dest_');
+            const altText = resolvedKrlDestCandidates
+              .slice(1)
+              .map((c) => `${c.station.name} (~${c.geodesicToDestinationMeters} m)`)
+              .join(', ');
+            destinationStationSelectionReason =
+              `${bestDest.station.name} dipilih sebagai stasiun tujuan KRL optimal menuju ${destination.displayName} ` +
+              `(jarak ke kampus ~${bestDest.geodesicToDestinationMeters} m via Commuter Line Tangerang)` +
+              (altText ? `; lebih dekat daripada ${altText} serta menghindari penghentian prematur di Tanah Abang/Duri.` : '.');
+          }
+        }
+
         const evalRuns: Array<{
           hub: CanonicalTransferAnchor;
           seg1: RouteSegmentResult;
           seg2: RouteSegmentResult;
+          seg2ObservedSteps?: RouteCandidateInput['observedSteps'];
           seg1Cache?: SegmentCacheEntry;
           seg2Cache?: SegmentCacheEntry;
           segNextDest: CanonicalPlace | null;
@@ -2469,7 +3236,7 @@ export async function executeMultimodalSequence(params: {
           billableElements += res1.billableElements;
 
           // Determine leg 2 destination
-          let segNextDest: CanonicalPlace | null = destination;
+          let segNextDest: CanonicalPlace | null = krlTargetDestPlace || destination;
           let nextTransferStatus: RouteSegmentResult['transferVerificationStatus'] = 'NOT_APPLICABLE';
           let nextTransferHubName: string | null = null;
           let nextTransferNote: string | null = null;
@@ -2538,6 +3305,9 @@ export async function executeMultimodalSequence(params: {
                 serviceVerificationTier: nextSegPlan.requiresServiceVerification
                   ? 'SERVICE_UNVERIFIED'
                   : 'NOT_APPLICABLE',
+                verificationMethod: 'SERVICE_UNVERIFIED',
+                modeEvidence: 'REPORTED',
+                isInferredAccess: false,
                 transferVerificationStatus: 'TRANSFER_BELUM_TERVERIFIKASI',
                 hubVerificationTier: 'TRANSFER_UNVERIFIED',
                 hubCoordinateSource: null,
@@ -2550,26 +3320,47 @@ export async function executeMultimodalSequence(params: {
               billableElements: 0,
             };
           } else {
-            res2 = await computeOrLoadSingleSegment({
-              gateway,
-              segPlan: nextSegPlan,
-              segOrigin: hubAnchor.place,
-              segDest: segNextDest,
-              geoResolution,
-              departureProfile,
-              departureProfileKey,
-              resultSource: params.resultSource,
-              routeGroupId: params.routeGroupId,
-              segmentCache,
-              transferStatus: nextTransferStatus,
-              transferHubName: nextTransferHubName,
-              transferNote: nextTransferNote,
-              hubVerificationTier: nextHubTier,
-              hubCoordinateSource: nextHubCoordSource,
-              forceIncompleteIdx,
-            });
-            physicalRequests += res2.physicalRequests;
-            billableElements += res2.billableElements;
+            try {
+              res2 = await computeOrLoadSingleSegment({
+                gateway,
+                segPlan: nextSegPlan,
+                segOrigin: hubAnchor.place,
+                segDest: segNextDest,
+                geoResolution,
+                departureProfile,
+                departureProfileKey,
+                resultSource: params.resultSource,
+                routeGroupId: params.routeGroupId,
+                segmentCache,
+                transferStatus: nextTransferStatus,
+                transferHubName: nextTransferHubName,
+                transferNote: nextTransferNote,
+                hubVerificationTier: nextHubTier,
+                hubCoordinateSource: nextHubCoordSource,
+                forceIncompleteIdx,
+                expandKrlNetworkGraph:
+                  !afterNextSegPlan && nextSegPlan.canonicalModeId === 'KRL_COMMUTER',
+              });
+              physicalRequests += res2.physicalRequests;
+              billableElements += res2.billableElements;
+            } catch (seg2Err) {
+              // Preserve completed leg 1 checkpoint immediately before batch pauses (IR-04)
+              if (
+                params.onSegmentCompleted &&
+                params.resultSource !== 'DRY_RUN_MOCK' &&
+                builtSegments.length === 0 &&
+                res1.segment.status === 'COMPLETED' &&
+                (res1.segment.distanceMeters ?? 0) > 0
+              ) {
+                const seg1Checkpoint: RouteSegmentResult = {
+                  ...res1.segment,
+                  hubVerificationTier: transferCheck1.hubVerificationTier,
+                };
+                const leg1Caches = res1.cacheEntry ? [res1.cacheEntry] : [];
+                await params.onSegmentCompleted([seg1Checkpoint], leg1Caches);
+              }
+              throw seg2Err;
+            }
           }
 
           // Upgrade hub tier if Google Maps departureStop confirms hub name
@@ -2622,6 +3413,7 @@ export async function executeMultimodalSequence(params: {
             hub: hubAnchor,
             seg1: {...res1.segment, hubVerificationTier: resolvedHubTier},
             seg2: res2.segment,
+            seg2ObservedSteps: res2.observedSteps,
             seg1Cache: res1.cacheEntry,
             seg2Cache: res2.cacheEntry,
             segNextDest,
@@ -2642,6 +3434,53 @@ export async function executeMultimodalSequence(params: {
           evalRuns.find((r) => r.seg1.status === 'COMPLETED') ||
           evalRuns[0];
 
+        // Persist segment cache entries for all verified segments computed across candidates
+        for (const r of evalRuns) {
+          if (r.seg1Cache) newlyComputedCacheEntries.push(r.seg1Cache);
+          if (r.seg2Cache) newlyComputedCacheEntries.push(r.seg2Cache);
+        }
+
+        // Decompose chosen multi-leg KRL segment (e.g., Tigaraksa -> Tanah Abang -> Duri -> Grogol)
+        let krlSegments: RouteSegmentResult[] = [chosenRun.seg2];
+        if (
+          nextSegPlan.canonicalModeId === 'KRL_COMMUTER' &&
+          chosenRun.seg2.status === 'COMPLETED' &&
+          chosenRun.segNextDest
+        ) {
+          const decomp = await decomposeMultiLegKrlSegment({
+            baseSegment: chosenRun.seg2,
+            observedSteps: chosenRun.seg2ObservedSteps,
+            segPlan: nextSegPlan,
+            segOrigin: chosenRun.hub.place,
+            segDest: chosenRun.segNextDest,
+            gateway,
+            geoResolution,
+            departureProfile,
+            departureProfileKey,
+            resultSource: params.resultSource,
+            routeGroupId: params.routeGroupId,
+            segmentCache,
+          });
+          krlSegments = decomp.segments;
+          physicalRequests += decomp.physicalRequests;
+          billableElements += decomp.billableElements;
+          if (decomp.newlyComputedCacheEntries.length > 0) {
+            newlyComputedCacheEntries.push(...decomp.newlyComputedCacheEntries);
+          }
+        }
+
+        const krlChainLabels = krlSegments
+          .map((s) => s.lineNameObserved || s.serviceNameObserved)
+          .filter((v): v is string => Boolean(v));
+        const destGeoToCampus =
+          chosenRun.segNextDest &&
+          computeGeodesicMeters(
+            chosenRun.segNextDest.lat,
+            chosenRun.segNextDest.lng,
+            destination.lat,
+            destination.lng
+          );
+
         for (const r of evalRuns) {
           evaluatedHubCandidates.push({
             hubId: r.hub.hubId,
@@ -2654,6 +3493,11 @@ export async function executeMultimodalSequence(params: {
             feederDistanceMeters: r.seg1.distanceMeters,
             trunkDistanceMeters: r.seg2.distanceMeters,
             totalNetworkDistanceMeters: r.totalMeters,
+            destinationStationId:
+              r === chosenRun ? resolvedKrlDestCandidates[0]?.station.stationId || null : null,
+            destinationStationName: r.segNextDest?.displayName || null,
+            lastMileDistanceMeters: r === chosenRun ? destGeoToCampus : null,
+            krlLineChain: r === chosenRun && krlChainLabels.length > 0 ? krlChainLabels : undefined,
             serviceVerified: r.seg2.serviceVerificationStatus !== 'SERVICE_UNVERIFIED',
             serviceVerificationTier: r.seg2.serviceVerificationTier || 'NOT_APPLICABLE',
             transferVerified: r.seg1.transferVerificationStatus === 'VERIFIED_TRANSFER',
@@ -2666,19 +3510,15 @@ export async function executeMultimodalSequence(params: {
           });
         }
 
-        // Persist segment cache entries for all verified segments computed across candidates
-        for (const r of evalRuns) {
-          if (r.seg1Cache) newlyComputedCacheEntries.push(r.seg1Cache);
-          if (r.seg2Cache) newlyComputedCacheEntries.push(r.seg2Cache);
-        }
-
         builtSegments.push(chosenRun.seg1);
         if (params.onSegmentCompleted && params.resultSource !== 'DRY_RUN_MOCK' && chosenRun.seg1.status === 'COMPLETED') {
           await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
         }
-        builtSegments.push(chosenRun.seg2);
-        if (params.onSegmentCompleted && params.resultSource !== 'DRY_RUN_MOCK' && chosenRun.seg2.status === 'COMPLETED') {
-          await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
+        for (const kSeg of krlSegments) {
+          builtSegments.push(kSeg);
+          if (params.onSegmentCompleted && params.resultSource !== 'DRY_RUN_MOCK' && kSeg.status === 'COMPLETED') {
+            await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
+          }
         }
 
         if (chosenRun.segNextDest) {
@@ -2727,6 +3567,14 @@ export async function executeMultimodalSequence(params: {
       } else {
         segDest = null;
       }
+    } else if (segPlan.canonicalModeId === 'KRL_COMMUTER') {
+      const nowIso = new Date().toISOString();
+      const expIso = computeCacheExpiryIso(nowIso);
+      const destCandidates = findDestinationKrlStationCandidates({destination, maxCandidates: 3});
+      if (destCandidates[0]) {
+        segDest = buildPlaceFromKrlStation(destCandidates[0].station, nowIso, expIso, 'hub_dest_');
+        destinationStationSelectionReason = `${destCandidates[0].station.name} dipilih sebagai stasiun tujuan KRL optimal menuju ${destination.displayName} (jarak ~${destCandidates[0].geodesicToDestinationMeters} m).`;
+      }
     }
 
     if (!segDest) {
@@ -2759,6 +3607,9 @@ export async function executeMultimodalSequence(params: {
         source: params.resultSource,
         serviceVerificationStatus: segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
         serviceVerificationTier: segPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
+        verificationMethod: 'SERVICE_UNVERIFIED',
+        modeEvidence: 'REPORTED',
+        isInferredAccess: false,
         transferVerificationStatus: 'TRANSFER_BELUM_TERVERIFIKASI',
         hubVerificationTier: 'TRANSFER_UNVERIFIED',
         hubCoordinateSource: null,
@@ -2800,6 +3651,9 @@ export async function executeMultimodalSequence(params: {
           source: params.resultSource,
           serviceVerificationStatus: remPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
           serviceVerificationTier: remPlan.requiresServiceVerification ? 'SERVICE_UNVERIFIED' : 'NOT_APPLICABLE',
+          verificationMethod: 'SERVICE_UNVERIFIED',
+          modeEvidence: 'REPORTED',
+          isInferredAccess: false,
           transferVerificationStatus: 'TRANSFER_BELUM_TERVERIFIKASI',
           hubVerificationTier: 'TRANSFER_UNVERIFIED',
           transferHubName: null,
@@ -2828,6 +3682,7 @@ export async function executeMultimodalSequence(params: {
       hubVerificationTier,
       hubCoordinateSource,
       forceIncompleteIdx,
+      expandKrlNetworkGraph: !nextSegPlan && segPlan.canonicalModeId === 'KRL_COMMUTER',
     });
     physicalRequests += segRes.physicalRequests;
     billableElements += segRes.billableElements;
@@ -2835,26 +3690,137 @@ export async function executeMultimodalSequence(params: {
       newlyComputedCacheEntries.push(segRes.cacheEntry);
     }
 
-    builtSegments.push(segRes.segment);
-
     if (
-      params.onSegmentCompleted &&
-      params.resultSource !== 'DRY_RUN_MOCK' &&
-      segRes.segment.status === 'COMPLETED'
+      segPlan.canonicalModeId === 'KRL_COMMUTER' &&
+      segRes.segment.status === 'COMPLETED' &&
+      !nextSegPlan
     ) {
-      await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
+      const decomp = await decomposeMultiLegKrlSegment({
+        baseSegment: segRes.segment,
+        observedSteps: segRes.observedSteps,
+        segPlan,
+        segOrigin: currentOrigin,
+        segDest,
+        gateway,
+        geoResolution,
+        departureProfile,
+        departureProfileKey,
+        resultSource: params.resultSource,
+        routeGroupId: params.routeGroupId,
+        segmentCache,
+      });
+      physicalRequests += decomp.physicalRequests;
+      billableElements += decomp.billableElements;
+      if (decomp.newlyComputedCacheEntries.length > 0) {
+        newlyComputedCacheEntries.push(...decomp.newlyComputedCacheEntries);
+      }
+      for (const s of decomp.segments) {
+        builtSegments.push(s);
+        if (params.onSegmentCompleted && params.resultSource !== 'DRY_RUN_MOCK' && s.status === 'COMPLETED') {
+          await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
+        }
+      }
+    } else {
+      builtSegments.push(segRes.segment);
+      if (
+        params.onSegmentCompleted &&
+        params.resultSource !== 'DRY_RUN_MOCK' &&
+        segRes.segment.status === 'COMPLETED'
+      ) {
+        await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
+      }
     }
 
     currentOrigin = segDest;
   }
 
-  const allComplete =
-    builtSegments.length === modePlan.segments.length &&
+  // Automatic Last-Mile Access Reconstruction (BAGIAN 4)
+  // Triggered ONLY when final reported mode is public transit (omitting egress) and current endpoint > 250m from final destination
+  const lastPlannedSeg = modePlan.segments[modePlan.segments.length - 1];
+  const priorSegmentsValid =
+    builtSegments.length > 0 &&
     builtSegments.every(
       (s) =>
         s.status === 'COMPLETED' &&
         s.distanceMeters !== null &&
         s.distanceMeters > 0 &&
+        s.serviceVerificationStatus !== 'SERVICE_UNVERIFIED' &&
+        s.transferVerificationStatus !== 'TRANSFER_BELUM_TERVERIFIKASI'
+    );
+  const remainingToFinalDest = computeGeodesicMeters(
+    currentOrigin.lat,
+    currentOrigin.lng,
+    destination.lat,
+    destination.lng
+  );
+
+  if (lastPlannedSeg?.isTransit && priorSegmentsValid && remainingToFinalDest > 250) {
+    const lastMile = await reconstructLastMileAccess({
+      gateway,
+      originHub: currentOrigin,
+      destination,
+      segmentIndex: builtSegments.length + 1,
+      geoResolution,
+      departureProfile,
+      departureProfileKey,
+      resultSource: params.resultSource,
+      routeGroupId: params.routeGroupId,
+      segmentCache,
+    });
+    physicalRequests += lastMile.physicalRequests;
+    billableElements += lastMile.billableElements;
+    if (lastMile.cacheEntry) {
+      newlyComputedCacheEntries.push(lastMile.cacheEntry);
+    }
+
+    if (lastMile.segment) {
+      const prevIdx = builtSegments.length - 1;
+      const arrLower = (builtSegments[prevIdx].arrivalStopObserved || '').toLowerCase();
+      const hubShortLast = currentOrigin.displayName
+        .toLowerCase()
+        .replace(/^stasiun\s+(?:krl|mrt|lrt(?:\s+jabodebek|\s+jakarta)?)\s+/, '')
+        .trim();
+      const providerConfirmedArr = Boolean(
+        arrLower && hubShortLast && (arrLower.includes(hubShortLast) || hubShortLast.includes(arrLower))
+      );
+      builtSegments[prevIdx] = {
+        ...builtSegments[prevIdx],
+        transferVerificationStatus: 'VERIFIED_TRANSFER',
+        hubVerificationTier:
+          builtSegments[prevIdx].hubVerificationTier === 'VERIFIED_PROVIDER_ROUTE' || providerConfirmedArr
+            ? 'VERIFIED_PROVIDER_ROUTE'
+            : 'VERIFIED_REGISTRY_HUB',
+        hubCoordinateSource: 'JABODETABEK_KRL_TOPOLOGY_GRAPH',
+        transferHubName: currentOrigin.displayName,
+        transferNote: `Transfer otomatis ke segmen last-mile (${lastMile.segment.rawModeText}) di ${currentOrigin.displayName}.`,
+      };
+      builtSegments.push(lastMile.segment);
+      if (
+        params.onSegmentCompleted &&
+        params.resultSource !== 'DRY_RUN_MOCK' &&
+        lastMile.segment.status === 'COMPLETED'
+      ) {
+        await params.onSegmentCompleted([...builtSegments], [...newlyComputedCacheEntries]);
+      }
+    }
+  }
+
+  // Re-index segments cleanly 1..N so UI, validators, and exporters see contiguous indices
+  for (let idx = 0; idx < builtSegments.length; idx++) {
+    builtSegments[idx] = {
+      ...builtSegments[idx],
+      segmentIndex: idx + 1,
+    };
+  }
+
+  const allComplete =
+    builtSegments.length >= modePlan.segments.length &&
+    builtSegments.every(
+      (s) =>
+        s.status === 'COMPLETED' &&
+        s.distanceMeters !== null &&
+        s.distanceMeters > 0 &&
+        s.serviceVerificationStatus !== 'SERVICE_UNVERIFIED' &&
         s.transferVerificationStatus !== 'TRANSFER_BELUM_TERVERIFIKASI'
     );
   const totalDistanceMeters = allComplete
@@ -2874,13 +3840,13 @@ export async function executeMultimodalSequence(params: {
     modePlan.segments.find((s) => s.segmentRole === 'MAIN_MODE') ?? modePlan.segments[0];
 
   const candidate: RouteCandidateInput = {
-    candidateId: `cand_multimodal_${modePlan.segments.length}seg`,
+    candidateId: `cand_multimodal_${builtSegments.length}seg`,
     providerTravelMode: mainSegmentPlan?.providerTravelMode || 'TRANSIT',
     totalDistanceMeters,
     transitDistanceMeters,
     walkingDistanceMeters,
     durationSeconds,
-    transferCount: Math.max(0, modePlan.segments.length - 1),
+    transferCount: Math.max(0, builtSegments.length - 1),
     observedSteps: [],
     segments: builtSegments,
     evaluatedHubCandidates,
@@ -2891,7 +3857,9 @@ export async function executeMultimodalSequence(params: {
     segments: builtSegments,
     evaluatedHubCandidates,
     newlyComputedCacheEntries,
+    destinationStationSelectionReason,
     physicalRequests,
     billableElements,
   };
 }
+

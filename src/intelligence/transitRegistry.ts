@@ -4,7 +4,13 @@ import {
   type HubVerificationTier,
   type ServiceVerificationTier,
   type TransitServiceDefinition,
+  type VerificationMethod,
 } from '../domain/types';
+import {
+  KRL_NETWORK_GRAPH_VERSION,
+  resolveKrlStation,
+  verifyKrlTopologyBetweenStops,
+} from './transitNetworkGraph';
 
 export const TRANSIT_REGISTRY_SOURCE =
   'Registri Jaringan Transit Jabodetabek (PT KCI / PT TransJakarta / PT MRT Jakarta / PT LRT Jakarta / KAI LRT Jabodebek — Referensi Publik Terkurasi)';
@@ -639,6 +645,24 @@ export interface TransitVerificationOutput {
   evidenceMatched: string[];
   missingEvidence: string[];
   reason: string;
+  verificationMethod?: VerificationMethod;
+  evidenceSource?: string;
+  lineId?: string | null;
+  stationIds?: string[];
+  providerEvidence?: {
+    agencyName: string | null;
+    lineName: string | null;
+    vehicleTypes: string[];
+    stops: string[];
+  };
+  registryEvidence?: {
+    registryVersion: string;
+    graphVersion: string;
+    matchedLineIds: string[];
+    matchedStationIds: string[];
+    transferValid?: boolean;
+  };
+  verificationTimestamp?: string;
 }
 
 /**
@@ -808,6 +832,54 @@ export function verifyTransitServiceEvidence(params: {
       };
     }
 
+    const nowIso = new Date().toISOString();
+    const stepTopologies = transitSteps.map((s) =>
+      verifyKrlTopologyBetweenStops({
+        departureStop: s.departureStop,
+        arrivalStop: s.arrivalStop,
+        lineName: s.lineName || s.lineShortName,
+      })
+    );
+    const overallTopology =
+      transitSteps.length >= 1
+        ? verifyKrlTopologyBetweenStops({
+            departureStop: transitSteps[0].departureStop,
+            arrivalStop: transitSteps[transitSteps.length - 1].arrivalStop,
+            lineName: transitSteps[0].lineName || transitSteps[0].lineShortName,
+          })
+        : null;
+
+    const topologyStationIds = Array.from(
+      new Set([
+        ...stepTopologies.flatMap((t) => t.matchedStationIds),
+        ...(overallTopology?.matchedStationIds || []),
+        ...transitSteps.flatMap((s) => [
+          resolveKrlStation(s.departureStop)?.stationId,
+          resolveKrlStation(s.arrivalStop)?.stationId,
+        ]).filter((x): x is string => Boolean(x)),
+      ])
+    );
+    const topologyLineIds = Array.from(
+      new Set([
+        ...stepTopologies.flatMap((t) => t.matchedLineIds),
+        ...(overallTopology?.matchedLineIds || []),
+      ])
+    );
+    const primaryLineId = topologyLineIds[0] || null;
+    const baseProviderEvidence = {
+      agencyName: observedAgency,
+      lineName: observedLine,
+      vehicleTypes: observedVehicleTypes,
+      stops: observedStops,
+    };
+    const baseRegistryEvidence = {
+      registryVersion: TRANSIT_REGISTRY_VERSION,
+      graphVersion: KRL_NETWORK_GRAPH_VERSION,
+      matchedLineIds: topologyLineIds,
+      matchedStationIds: topologyStationIds,
+      transferValid: Boolean(overallTopology?.verified || stepTopologies.some((t) => t.verified)),
+    };
+
     // Layered KRL verification:
     // Layer 1: VERIFIED_OPERATOR (KAI Commuter / PT Kereta Commuter Indonesia / KCI)
     const opMatch = KRL_KNOWN_OPERATOR_TOKENS.find((tok) => agencyBlob.includes(tok));
@@ -820,9 +892,20 @@ export function verifyTransitServiceEvidence(params: {
         observedLine,
         observedVehicleTypes,
         observedStops,
-        evidenceMatched: [`operator:${opMatch}`, ...observedVehicleTypes.map((v) => `vehicle:${v}`)],
+        evidenceMatched: [
+          `operator:${opMatch}`,
+          ...observedVehicleTypes.map((v) => `vehicle:${v}`),
+          ...topologyLineIds.map((l) => `line_graph:${l}`),
+        ],
         missingEvidence: [],
         reason: `KRL Commuter Line terverifikasi operator (${observedAgency || opMatch}) [${TRANSIT_REGISTRY_VERSION}].`,
+        verificationMethod: 'PROVIDER_OPERATOR',
+        evidenceSource: `PROVIDER_AGENCY+KRL_GRAPH(${KRL_NETWORK_GRAPH_VERSION})`,
+        lineId: primaryLineId,
+        stationIds: topologyStationIds,
+        providerEvidence: baseProviderEvidence,
+        registryEvidence: baseRegistryEvidence,
+        verificationTimestamp: nowIso,
       };
     }
 
@@ -839,14 +922,63 @@ export function verifyTransitServiceEvidence(params: {
         observedLine,
         observedVehicleTypes,
         observedStops,
-        evidenceMatched: [`line:${lineMatch}`, ...observedVehicleTypes.map((v) => `vehicle:${v}`)],
-        missingEvidence: [],
+        evidenceMatched: [
+          `line:${lineMatch}`,
+          ...observedVehicleTypes.map((v) => `vehicle:${v}`),
+          ...topologyStationIds.map((s) => `station_graph:${s}`),
+        ],
+        missingEvidence: observedAgency ? [] : ['Nama operator kosong dari provider (terverifikasi via identitas jalur resmi KRL + topologi jaringan).'],
         reason: `KRL Commuter Line terverifikasi jalur ("${observedLine || lineMatch}") [${TRANSIT_REGISTRY_VERSION}].`,
+        verificationMethod: 'PROVIDER_LINE',
+        evidenceSource: `PROVIDER_LINE+KRL_GRAPH(${KRL_NETWORK_GRAPH_VERSION})`,
+        lineId: primaryLineId,
+        stationIds: topologyStationIds,
+        providerEvidence: baseProviderEvidence,
+        registryEvidence: baseRegistryEvidence,
+        verificationTimestamp: nowIso,
       };
     }
 
-    // Layer 3: VERIFIED_STATION_CORRIDOR
-    // Even if agencyName is empty ("") or generic, verify COMMUTER_TRAIN (or HEAVY_RAIL) + known KRL stations!
+    // Layer 3: NETWORK_TOPOLOGY_VERIFIED (when provider agencyName is empty, verify stop pair & line connectivity in KRL graph)
+    const hasRailLikeVehicle = observedVehicleTypes.some(
+      (v) => v === 'COMMUTER_TRAIN' || v === 'HEAVY_RAIL' || v === 'RAIL'
+    );
+    const allTransitStepsHaveTopology =
+      transitSteps.length > 0 && stepTopologies.every((t) => t.verified);
+    const topologyConfirmed =
+      hasRailLikeVehicle &&
+      (allTransitStepsHaveTopology || Boolean(overallTopology?.verified)) &&
+      topologyLineIds.length > 0;
+
+    if (topologyConfirmed) {
+      return {
+        verified: true,
+        status: 'VERIFIED',
+        tier: 'NETWORK_TOPOLOGY_VERIFIED',
+        observedAgency,
+        observedLine,
+        observedVehicleTypes,
+        observedStops,
+        evidenceMatched: [
+          ...observedVehicleTypes.map((v) => `vehicle:${v}`),
+          ...topologyLineIds.map((l) => `graph_line:${l}`),
+          ...topologyStationIds.map((s) => `graph_station:${s}`),
+        ],
+        missingEvidence: observedAgency
+          ? []
+          : ['Nama operator kosong pada respons provider (terverifikasi berlapis melalui bukti topologi jaringan KRL Jabodetabek).'],
+        reason: `KRL Commuter Line terverifikasi melalui bukti topologi jaringan (${overallTopology?.reason || stepTopologies.map((t) => t.reason).join('; ')}) meski operator/agency ${observedAgency ? `"${observedAgency}"` : 'kosong'} [${KRL_NETWORK_GRAPH_VERSION}].`,
+        verificationMethod: 'NETWORK_TOPOLOGY_EVIDENCE',
+        evidenceSource: `PROVIDER_STOPS+KRL_NETWORK_GRAPH(${KRL_NETWORK_GRAPH_VERSION})`,
+        lineId: primaryLineId,
+        stationIds: topologyStationIds,
+        providerEvidence: baseProviderEvidence,
+        registryEvidence: baseRegistryEvidence,
+        verificationTimestamp: nowIso,
+      };
+    }
+
+    // Layer 4: VERIFIED_STATION_CORRIDOR (fallback when COMMUTER_TRAIN + at least 1 known KRL station)
     const hasCommuterTrainOrHeavyRail = observedVehicleTypes.some(
       (v) => v === 'COMMUTER_TRAIN' || v === 'HEAVY_RAIL'
     );
@@ -879,16 +1011,23 @@ export function verifyTransitServiceEvidence(params: {
         ],
         missingEvidence: observedAgency ? [] : ['Nama operator kosong dari provider (diverifikasi via vehicleType + koridor stasiun KRL resmi).'],
         reason: `KRL Commuter Line terverifikasi melalui koridor stasiun (${uniqueStations.join(', ')}) + ${observedVehicleTypes.join('/')} meski operator/agency ${observedAgency ? `"${observedAgency}"` : 'kosong'} [${TRANSIT_REGISTRY_VERSION}].`,
+        verificationMethod: 'STATION_CORRIDOR',
+        evidenceSource: `PROVIDER_VEHICLE_STATIONS(${TRANSIT_REGISTRY_VERSION})`,
+        lineId: primaryLineId,
+        stationIds: topologyStationIds,
+        providerEvidence: baseProviderEvidence,
+        registryEvidence: baseRegistryEvidence,
+        verificationTimestamp: nowIso,
       };
     }
 
-    // Insufficient proof: bare RAIL, bare word "kereta", or generic "stasiun" without KRL station/line/operator identity
+    // Insufficient proof: bare RAIL, bare word "kereta", or generic "stasiun X -> stasiun Y" without KRL station/line/operator identity
     const missing: string[] = [
       'Operator resmi KAI Commuter / KCI tidak ditemukan pada transitLine.agencies.',
       'Nama jalur KRL Commuter Line resmi (Rangkasbitung/Tangerang/Bogor/Cikarang/Tanjung Priok Line) tidak ditemukan.',
       observedVehicleTypes.includes('RAIL') && !observedVehicleTypes.includes('COMMUTER_TRAIN')
-        ? 'vehicleType hanya RAIL generik (bukan COMMUTER_TRAIN dengan stasiun koridor KRL yang dikenal).'
-        : 'Stasiun keberangkatan/kedatangan tidak cocok dengan registri stasiun KRL Jabodetabek.',
+        ? 'vehicleType hanya RAIL generik tanpa pasangan stasiun KRL valid pada graf jaringan KRL.'
+        : 'Stasiun keberangkatan/kedatangan tidak cocok dengan graf jaringan stasiun KRL Jabodetabek.',
     ];
     return {
       verified: false,
@@ -900,7 +1039,14 @@ export function verifyTransitServiceEvidence(params: {
       observedStops,
       evidenceMatched: observedVehicleTypes.map((v) => `vehicle_only:${v}`),
       missingEvidence: missing,
-      reason: `Bukti KRL tidak cukup (${observedVehicleTypes.join(', ') || 'NONE'}; agency=${observedAgency || 'kosong'}; line=${observedLine || 'kosong'}; stops=${observedStops.join(' -> ') || 'kosong'}). Vehicle class RAIL / kata "kereta" / "stasiun" generik tidak membuktikan KRL Commuter Line.`,
+      reason: `Bukti KRL tidak cukup (${observedVehicleTypes.join(', ') || 'NONE'}; agency=${observedAgency || 'kosong'}; line=${observedLine || 'kosong'}; stops=${observedStops.join(' -> ') || 'kosong'}). Vehicle class RAIL / kata "kereta" / "stasiun" generik tanpa bukti jaringan KRL tidak membuktikan KRL Commuter Line.`,
+      verificationMethod: 'SERVICE_UNVERIFIED',
+      evidenceSource: `UNVERIFIED(${KRL_NETWORK_GRAPH_VERSION})`,
+      lineId: null,
+      stationIds: topologyStationIds,
+      providerEvidence: baseProviderEvidence,
+      registryEvidence: baseRegistryEvidence,
+      verificationTimestamp: nowIso,
     };
   }
 
@@ -929,7 +1075,11 @@ export function verifyTransitServiceEvidence(params: {
 
   if (params.expectedModeId === 'MIKROTRANS' || params.expectedModeId === 'JAKLINGKO') {
     const isTjTrunkOnly =
-      (combinedEvidenceText.includes('transjakarta') || combinedEvidenceText.includes('busway')) &&
+      (combinedEvidenceText.includes('transjakarta') ||
+        combinedEvidenceText.includes('transportasi jakarta') ||
+        combinedEvidenceText.includes('busway') ||
+        /\bkoridor\s+\d+\b/i.test(lineBlob) ||
+        /\bhalte\b/i.test(stopsBlob)) &&
       !combinedEvidenceText.includes('mikrotrans') &&
       !combinedEvidenceText.includes('jaklingko') &&
       !/\bjak[\s-]?\d+\b/i.test(combinedEvidenceText);

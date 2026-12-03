@@ -215,6 +215,11 @@ export function buildCarbonEmissionFinalWorkbook(
     'Frekuensi_Mingguan',
     'Emisi_Mingguan_kgCO2e',
     'Status_Kualitas_Data',
+    'Jarak_Moda_Dilaporkan_km',
+    'Jarak_Akses_Inferred_km',
+    'Emisi_Moda_Dilaporkan_kgCO2e',
+    'Emisi_Akses_Inferred_kgCO2e',
+    'Label_Estimasi_Rute',
   ];
   const respondentAoa: Array<Array<string | number>> = [respondentHeaders];
 
@@ -230,6 +235,8 @@ export function buildCarbonEmissionFinalWorkbook(
     'Faktor_Emisi_Segmen',
     'Emisi_Segmen_kgCO2e',
     'Status_Validasi_Segmen',
+    'Mode_Bukti_Segmen',
+    'Akses_Inferred',
   ];
   const segmentAoa: Array<Array<string | number>> = [segmentHeaders];
 
@@ -303,7 +310,44 @@ export function buildCarbonEmissionFinalWorkbook(
     let factorSource = '';
     let factorUnit = '';
     let emissionPerTrip: number | '' = '';
+    let observedEmissionVal: number | '' = '';
+    let inferredEmissionVal: number | '' = '';
     let qualityStatus = '';
+
+    const segsForSplit = isValid ? result?.segments || [] : [];
+    const seenSplit = new Set<number>();
+    let observedDistMetersSplit = 0;
+    let inferredDistMetersSplit = 0;
+    for (const s of segsForSplit) {
+      if (seenSplit.has(s.segmentIndex)) continue;
+      seenSplit.add(s.segmentIndex);
+      if (s.status === 'COMPLETED' && (s.distanceMeters ?? 0) > 0) {
+        if (s.isInferredAccess || s.modeEvidence === 'INFERRED_LAST_MILE') {
+          inferredDistMetersSplit += Math.round(s.distanceMeters || 0);
+        } else {
+          observedDistMetersSplit += Math.round(s.distanceMeters || 0);
+        }
+      }
+    }
+    const observedKmSplit: number | '' =
+      isValid && oneWayKm !== null
+        ? observedDistMetersSplit > 0
+          ? metersToKm2Decimals(observedDistMetersSplit) ?? oneWayKm
+          : oneWayKm
+        : '';
+    const inferredKmSplit: number | '' =
+      isValid && oneWayKm !== null
+        ? inferredDistMetersSplit > 0
+          ? metersToKm2Decimals(inferredDistMetersSplit) ?? 0
+          : 0
+        : '';
+    const estimationLabel =
+      result?.routeEstimationLabels?.join(', ') ||
+      [
+        ...(row.geoResolution.isProxy ? ['PROXY_ESTIMATE'] : []),
+        ...(inferredDistMetersSplit > 0 ? ['INFERRED_LAST_MILE'] : []),
+      ].join(', ') ||
+      (isValid ? 'DIRECT_NETWORK' : '');
 
     if (!isValid) {
       if (result?.status === 'SIMULASI_BUKAN_HASIL_VALID' || result?.source === 'DRY_RUN_MOCK') {
@@ -321,6 +365,8 @@ export function buildCarbonEmissionFinalWorkbook(
           factorSource = approved.sourceCitation;
           factorUnit = approved.unit;
           emissionPerTrip = round4(oneWayKm * approved.factorKgCo2ePerPkm);
+          observedEmissionVal = emissionPerTrip;
+          inferredEmissionVal = 0;
           totalTripEmission += emissionPerTrip;
           respondentsWithCalculatedEmission++;
           qualityStatus =
@@ -330,11 +376,13 @@ export function buildCarbonEmissionFinalWorkbook(
         }
       } else {
         // Multimodal: sum emission strictly ONCE per unique segmentIndex using each segment's own mode factor
-        // (feeder motor uses motor factor; KRL uses KRL factor; TransJakarta uses TJ factor — NEVER merged!)
+        // (feeder motor uses motor factor; KRL uses KRL factor; inferred last-mile tracked separately!)
         const segs = result?.segments || [];
         const seenSegIndices = new Set<number>();
         let allSegsHaveFactor = segs.length > 0;
         let sumEmission = 0;
+        let sumObservedEmission = 0;
+        let sumInferredEmission = 0;
         const usedSources = new Set<string>();
 
         for (const seg of segs) {
@@ -348,12 +396,20 @@ export function buildCarbonEmissionFinalWorkbook(
             allSegsHaveFactor = false;
             break;
           }
-          sumEmission += segKm * approved.factorKgCo2ePerPkm;
+          const segEm = segKm * approved.factorKgCo2ePerPkm;
+          sumEmission += segEm;
+          if (seg.isInferredAccess || seg.modeEvidence === 'INFERRED_LAST_MILE') {
+            sumInferredEmission += segEm;
+          } else {
+            sumObservedEmission += segEm;
+          }
           usedSources.add(approved.sourceCitation);
         }
 
         if (allSegsHaveFactor && oneWayKm !== null && oneWayKm > 0) {
           emissionPerTrip = round4(sumEmission);
+          observedEmissionVal = round4(sumObservedEmission);
+          inferredEmissionVal = round4(sumInferredEmission);
           factorVal = round4(sumEmission / oneWayKm);
           factorSource = Array.from(usedSources).join('; ');
           factorUnit = 'kgCO2e/pkm (tertimbang segmen)';
@@ -393,6 +449,11 @@ export function buildCarbonEmissionFinalWorkbook(
       weeklyFreq !== null ? weeklyFreq : '',
       weeklyEmission,
       qualityStatus,
+      observedKmSplit,
+      inferredKmSplit,
+      observedEmissionVal,
+      inferredEmissionVal,
+      estimationLabel,
     ]);
 
     // Sheet 3: DETAIL_SEGMEN (only real valid segments; never synthetic, never double-counted!)
@@ -414,6 +475,7 @@ export function buildCarbonEmissionFinalWorkbook(
           planSeg?.serviceCategory ??
           getServiceCategoryForMode(seg.canonicalModeId);
 
+        const isInferredSeg = Boolean(seg.isInferredAccess) || seg.modeEvidence === 'INFERRED_LAST_MILE';
         segmentAoa.push([
           anonId,
           seg.segmentIndex,
@@ -426,6 +488,8 @@ export function buildCarbonEmissionFinalWorkbook(
           segFactor,
           segEmission,
           approved ? seg.status : 'FAKTOR_BELUM_DITETAPKAN',
+          seg.modeEvidence || (isInferredSeg ? 'INFERRED_LAST_MILE' : 'REPORTED'),
+          isInferredSeg ? 'YA' : 'TIDAK',
         ]);
       }
     }
@@ -525,13 +589,21 @@ export function buildCarbonEmissionFinalWorkbook(
   const wsSegmen = XLSX.utils.aoa_to_sheet(segmentAoa);
   const wsFaktor = XLSX.utils.aoa_to_sheet(faktorAoa);
 
-  const km2Cols = new Set(['Jarak_Satu_Arah_km', 'Jarak_Pulang_Pergi_km', 'Jarak_Segmen_km']);
+  const km2Cols = new Set([
+    'Jarak_Satu_Arah_km',
+    'Jarak_Pulang_Pergi_km',
+    'Jarak_Segmen_km',
+    'Jarak_Moda_Dilaporkan_km',
+    'Jarak_Akses_Inferred_km',
+  ]);
   const em4Cols = new Set([
     'Faktor_Emisi_kgCO2e_per_pkm',
     'Emisi_Per_Perjalanan_kgCO2e',
     'Emisi_Mingguan_kgCO2e',
     'Faktor_Emisi_Segmen',
     'Emisi_Segmen_kgCO2e',
+    'Emisi_Moda_Dilaporkan_kgCO2e',
+    'Emisi_Akses_Inferred_kgCO2e',
   ]);
 
   styleResearchSheet(wsRingkasan, ringkasanAoa, new Set(), new Set());

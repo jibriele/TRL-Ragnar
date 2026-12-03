@@ -470,7 +470,7 @@ test('IR-04 (105 respondents): Browser refresh + partial multimodal segment reco
   // Verify RESP-040 segment 1 was already persisted before segment 2 failed!
   const savedPartial = midSnap.results[mmRow.routeFingerprint];
   assert.ok(savedPartial);
-  assert.equal(savedPartial.status, 'INCOMPLETE');
+  assert.equal(savedPartial.status, 'PARTIAL_RESULT');
   assert.equal(savedPartial.segments.length, 1);
   const seg1SavedDist = savedPartial.segments[0].distanceMeters;
   assert.ok(seg1SavedDist && seg1SavedDist > 0);
@@ -527,8 +527,9 @@ test('IR-04 (105 respondents): Browser refresh + partial multimodal segment reco
   );
   const mmResult = resumed.results[mmRow.routeFingerprint];
   assert.ok(mmResult);
-  assert.equal(mmResult.segments.length, 2);
+  assert.equal(mmResult.segments.length, 3);
   assert.equal(mmResult.segments[0].distanceMeters, seg1SavedDist);
+  assert.equal(mmResult.segments[2].modeEvidence, 'INFERRED_LAST_MILE');
   assert.equal(computePortableStatusSummary(resumed).completedValid, 105);
 });
 

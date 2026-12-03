@@ -541,10 +541,53 @@ export interface DistanceValidationAudit {
 export type ServiceVerificationTier =
   | 'VERIFIED_OPERATOR'
   | 'VERIFIED_LINE'
+  | 'NETWORK_TOPOLOGY_VERIFIED'
   | 'VERIFIED_STATION_CORRIDOR'
   | 'INFERRED_SERVICE'
   | 'SERVICE_UNVERIFIED'
   | 'NOT_APPLICABLE';
+
+export type VerificationMethod =
+  | 'PROVIDER_OPERATOR'
+  | 'PROVIDER_LINE'
+  | 'NETWORK_TOPOLOGY_EVIDENCE'
+  | 'STATION_CORRIDOR'
+  | 'INFERRED_LAST_MILE'
+  | 'SERVICE_UNVERIFIED'
+  | 'NOT_APPLICABLE';
+
+export type ModeEvidenceType =
+  | 'REPORTED'
+  | 'INFERRED_TRANSFER'
+  | 'INFERRED_LAST_MILE';
+
+export interface LastMileCandidateOption {
+  modeId: CanonicalModeId;
+  modeLabel: string;
+  providerTravelMode: ProviderTravelMode;
+  distanceMeters: number | null;
+  distanceKm: number | null;
+  durationSeconds?: number | null;
+  durationMinutes: number | null;
+  evidenceSource: string;
+  feasible?: boolean;
+  verified: boolean;
+  selected: boolean;
+  verificationStatus?: string;
+  rejectionReason: string | null;
+}
+
+export interface LastMileReconstructionDetails {
+  candidateLastMileModes: LastMileCandidateOption[];
+  selectedLastMileMode: string;
+  selectedModeId?: CanonicalModeId;
+  distanceKm: number | null;
+  durationMinutes: number | null;
+  evidenceSource: string;
+  inferenceReason: string;
+  verificationStatus: 'INFERRED_LAST_MILE' | 'VERIFIED' | 'SERVICE_UNVERIFIED' | 'NOT_APPLICABLE';
+  alternatives: LastMileCandidateOption[];
+}
 
 export type HubVerificationTier =
   | 'REGISTRY_CANDIDATE'
@@ -569,6 +612,10 @@ export interface EvaluatedHubCandidateRecord {
   transferVerified: boolean;
   selected: boolean;
   rejectionReason: string | null;
+  destinationStationId?: string | null;
+  destinationStationName?: string | null;
+  lastMileDistanceMeters?: number | null;
+  krlLineChain?: string[];
 }
 
 export interface RouteSegmentResult {
@@ -603,6 +650,27 @@ export interface RouteSegmentResult {
   serviceVerificationReason?: string | null;
   serviceVerificationEvidence?: string[];
   serviceMissingEvidence?: string[];
+  verificationMethod?: VerificationMethod | null;
+  evidenceSource?: string | null;
+  lineId?: string | null;
+  stationIds?: string[];
+  providerEvidence?: {
+    agencyName?: string | null;
+    lineName?: string | null;
+    vehicleTypes?: string[];
+    stops?: string[];
+  } | null;
+  registryEvidence?: {
+    registryVersion?: string | null;
+    graphVersion?: string | null;
+    matchedLineIds?: string[];
+    matchedStationIds?: string[];
+    transferValid?: boolean;
+  } | null;
+  verificationTimestamp?: string | null;
+  modeEvidence?: ModeEvidenceType;
+  isInferredAccess?: boolean;
+  lastMileDetails?: LastMileReconstructionDetails | null;
   transferVerificationStatus: 'VERIFIED_TRANSFER' | 'TRANSFER_BELUM_TERVERIFIKASI' | 'NOT_APPLICABLE';
   hubVerificationTier?: HubVerificationTier;
   hubCoordinateSource?: string | null;
@@ -697,6 +765,15 @@ export interface RouteGroupResult {
   destination: CanonicalPlace;
   totalDistanceMeters: number | null;
   totalDistanceKm: number | null;
+  /** Strictly separated observed (reported-mode) vs inferred access distances */
+  observedModeDistanceMeters?: number | null;
+  inferredAccessDistanceMeters?: number | null;
+  estimatedFullRouteDistanceMeters?: number | null;
+  transferCount?: number;
+  destinationStationSelectionReason?: string | null;
+  isProxyEstimate?: boolean;
+  hasInferredLastMile?: boolean;
+  routeEstimationLabels?: Array<'PROXY_ESTIMATE' | 'INFERRED_LAST_MILE' | 'DIRECT_NETWORK'>;
   /** Strictly for Dry-Run preview watermark — NEVER exported into official distance columns */
   simulatedPreviewMeters?: number | null;
   transitDistanceMeters: number | null;
